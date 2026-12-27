@@ -41,7 +41,7 @@ function assertInsideAllowedDirs(target, label) {
 const API_KEY = (process.env.DEEPSEEK_API_KEY ?? "").trim();
 
 const PROJECT_NAME = "deepseek-tool-apis-mcp";
-const SERVER_INFO = { name: "deepseek-tool-apis", title: "DeepSeek Tool APIs MCP (Search / Image Search / Fetch / OCR / TTS / ASR)", version: "1.1.0" };
+const SERVER_INFO = { name: "deepseek-tool-apis", title: "DeepSeek Tool APIs MCP (Search / Image Search / Fetch / OCR / TTS / ASR)", version: "1.2.0" };
 const USER_AGENT = `${PROJECT_NAME}/${SERVER_INFO.version}`;
 const SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const SEARCH_TIMEOUT_MS = 30_000;

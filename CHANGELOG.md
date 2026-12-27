@@ -2,7 +2,7 @@
 
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/2.0.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.2.0] - 2026-12-27
 
 ### Added
 
@@ -46,5 +46,6 @@
 - TTS 拒绝覆盖已存在文件，避免模型误写同名路径。
 - API Key 不写入日志、错误信息或工具输出。
 
+[1.2.0]: https://github.com/EVOL233awa/deepseek-tool-apis-mcp/releases/tag/v1.2.0
 [1.1.0]: https://github.com/EVOL233awa/deepseek-tool-apis-mcp/releases/tag/v1.1.0
 [1.0.0]: https://github.com/EVOL233awa/deepseek-tool-apis-mcp/releases/tag/v1.0.0

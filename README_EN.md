@@ -4,7 +4,7 @@
 
 DeepSeek's standalone tool APIs, exposed as MCP tools.
 
-`v1.1.0` · Node.js ≥ 20 · Zero runtime dependencies · MCP stdio
+`v1.2.0` · Node.js ≥ 20 · Zero runtime dependencies · MCP stdio
 
 ![CI](https://github.com/EVOL233awa/deepseek-tool-apis-mcp/actions/workflows/ci.yml/badge.svg)
 
@@ -201,7 +201,7 @@ Zero dependencies, no `npm install` needed; `node server.mjs` starts the MCP std
 `--check` only reads configuration and makes no network requests (CLI output is in Chinese):
 
 ```text
-deepseek-tool-apis-mcp 1.1.0
+deepseek-tool-apis-mcp 1.2.0
 node: v22.x
 api_base: https://api.deepseek.com
 api_key: 已配置

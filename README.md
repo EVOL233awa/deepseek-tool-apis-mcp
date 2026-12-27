@@ -4,7 +4,7 @@
 
 把 DeepSeek 独立工具接口封装成 MCP 工具，供 AI 客户端调用。
 
-`v1.1.0` · Node.js ≥ 20 · 零运行时依赖 · MCP stdio
+`v1.2.0` · Node.js ≥ 20 · 零运行时依赖 · MCP stdio
 
 ![CI](https://github.com/EVOL233awa/deepseek-tool-apis-mcp/actions/workflows/ci.yml/badge.svg)
 
@@ -201,7 +201,7 @@ node server.mjs --check
 `--check` 只读取配置、不发网络请求：
 
 ```text
-deepseek-tool-apis-mcp 1.1.0
+deepseek-tool-apis-mcp 1.2.0
 node: v22.x
 api_base: https://api.deepseek.com
 api_key: 已配置

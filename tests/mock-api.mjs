@@ -657,7 +657,7 @@ server.close();
 console.log("\n【CLI】");
 const cliEnv = { ...process.env, DEEPSEEK_API_KEY: "test-key" };
 const versionOut = await execFileAsync(process.execPath, [serverPath, "--version"], { env: cliEnv });
-ok("--version 输出版本", versionOut.stdout.includes("deepseek-tool-apis-mcp 1.1.0"), versionOut.stdout.trim());
+ok("--version 输出版本", versionOut.stdout.includes("deepseek-tool-apis-mcp 1.2.0"), versionOut.stdout.trim());
 const helpOut = await execFileAsync(process.execPath, [serverPath, "--help"], { env: cliEnv });
 ok("--help 列出缓存变量", helpOut.stdout.includes("DEEPSEEK_SEARCH_CACHE_TTL_MS"));
 const checkOut = await execFileAsync(process.execPath, [serverPath, "--check"], { env: cliEnv });
