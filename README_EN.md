@@ -4,13 +4,13 @@
 
 DeepSeek's standalone tool APIs, exposed as MCP tools.
 
-`v1.0.0` · Node.js ≥ 20 · Zero runtime dependencies · MCP stdio
+`v1.0.0` + [Unreleased](CHANGELOG.md#unreleased) · Node.js ≥ 20 · Zero runtime dependencies · MCP stdio
 
 ![CI](https://github.com/EVOL233awa/deepseek-tool-apis-mcp/actions/workflows/ci.yml/badge.svg)
 
 > Unofficial project, not affiliated with DeepSeek. API terms and pricing are governed by the [official DeepSeek documentation](https://api-docs.deepseek.com/).
 >
-> **Every call is billed; there is no free quota.** These are the standalone Search/Fetch/OCR/TTS/ASR APIs, not server-side tools inside a chat model, so the "tool calls are free" policy does not apply.
+> **Standalone API usage is billed. Cache hits are free.** These are the standalone Search/Fetch/OCR/TTS/ASR APIs, not server-side tools inside a chat model, so the "tool calls are free" policy does not apply.
 
 ## Contents
 
@@ -27,7 +27,7 @@ DeepSeek's standalone tool APIs, exposed as MCP tools.
 
 ## Why use it
 
-- **Five tools, one process**: Search, Fetch, OCR, TTS and ASR are model-free endpoints that can be called outside a chat turn.
+- **Six tools, one process**: Web search, image search, page fetching, OCR, TTS and ASR work independently of a chat model.
 - **Zero runtime dependencies**: A single `server.mjs` using only Node built-ins; no `npm install` required.
 - **Visible cost**: Every call reports "billed N requests/pages ≈ ¥X" and distinguishes success, failure and cache hits.
 - **No double billing for repeats**: Search results are cached for 5 minutes and fetched pages for 60 minutes; identical calls served from the in-process cache cost nothing.
@@ -39,6 +39,7 @@ DeepSeek's standalone tool APIs, exposed as MCP tools.
 | Tool | DeepSeek endpoint | Description |
 |---|---|---|
 | `deepseek_search` | `POST /v1/tools/search` | Runs 1–10 queries in parallel and merges results by URL across queries; returns title, URL, score, authority, date and summary |
+| `deepseek_image_search` | `POST /v1/tools/search` | Search by text or image, optionally within a region; returns image links and source pages |
 | `deepseek_fetch` | `POST /v1/tools/fetch` | Fetches 1–10 pages in parallel and returns Markdown content; `offset` continues long pages |
 | `deepseek_ocr` | `POST /v1/tools/ocr` | PDF/DOC/DOCX/PPT/PPTX/images, page-by-page text; up to 5 files in parallel |
 | `deepseek_tts` | `POST /v1/tools/tts` | Text to speech (wav/pcm); writes the audio to disk and returns its path |
@@ -64,6 +65,39 @@ DeepSeek's standalone tool APIs, exposed as MCP tools.
 - Results sharing a URL across queries are merged: highest score, longest summary/content, plus the number of matching queries.
 - `rerank_score ≥ 1.5` is labeled "high quality"; `authority ≥ 3` is labeled "highly authoritative".
 
+### Image search
+
+**Not included in v1.0.0.** Run the updated source and restart the MCP server. If `DEEPSEEK_ENABLED_TOOLS` is set, add `image_search` to the list. `search` alone still enables web search only.
+
+`deepseek_image_search` accepts one `query` or one `image` with optional text. To search by text:
+
+```json
+{"query": "West Lake Hangzhou in snow", "count": 5}
+```
+
+To search by public image URL:
+
+```json
+{"image": {"url": "https://api-docs.deepseek.com/img/chatbot_response_blocks_cn.webp"}, "count": 3}
+```
+
+To search the central region of a local image:
+
+```json
+{
+  "image": {
+    "file": "D:/pictures/lake.jpg",
+    "region": {"x_min": 0.2, "y_min": 0.2, "x_max": 0.8, "y_max": 0.8}
+  },
+  "query": "same location in autumn"
+}
+```
+
+- Set exactly one of `image.file`, `image.url` or `image.base64`. **The entire local file is uploaded to the configured API even when a region is specified.** Restrict reads with `DEEPSEEK_ALLOWED_DIRS`. The API retrieves remote URLs. Supply plain Base64 without a `data:` prefix.
+- JPEG, PNG, GIF (first frame) and WebP are supported, up to 32 MiB and 10–8192 pixels per side. `region` uses relative coordinates from 0 to 1 and defaults to the whole image. Each maximum must exceed its minimum.
+- `query` and `ori_question` each take 1–10,000 Unicode characters. `localization` accepts an IP address. `count` defaults to 10 (1–50). Web and image searches share cache settings but use separate keys.
+- Results include source pages, summaries and available image links. No images are downloaded automatically. Set `need_content: true` for interleaved text and images in page order. The original site URL may be missing. Temporary image and thumbnail links are valid for seven days; use them unchanged. See the [official guide](https://api-docs.deepseek.com/guides/search/).
+
 ### Fetch
 
 ```jsonc
@@ -71,7 +105,7 @@ DeepSeek's standalone tool APIs, exposed as MCP tools.
 ```
 
 - Accepts only HTTP/HTTPS URLs with a host, ≤8192 characters, without username or password.
-- There is no server-side pagination: every call fetches the whole page and bills once; `offset` is a client-side slice.
+- `offset` slices the page locally. A cache hit is free; a miss fetches the full page and is billed only if content is returned.
 - Truncation returns "continue with offset: N", which can be passed directly to the next call; content that genuinely ends with an ellipsis is not misreported as truncated.
 - `offset` counts JavaScript UTF-16 code units; for Chinese text it matches the returned offset, while an emoji may take 2 code units.
 - With multiple URLs, the output budget (24,000 characters by default, adjustable via `DEEPSEEK_MAX_OUTPUT_CHARS`) is shared across the remaining pages; `max_chars` remains the per-page cap.
@@ -106,7 +140,7 @@ DeepSeek's standalone tool APIs, exposed as MCP tools.
 
 ```text
 deepseek-tool-apis-mcp/
-├── server.mjs              # Everything: MCP protocol + five tools + caches
+├── server.mjs              # Everything: MCP protocol + six tools + caches
 ├── tests/
 │   ├── unit.mjs            # Pure-function unit tests (zero cost)
 │   ├── protocol.mjs        # Protocol tests (zero cost)
@@ -124,7 +158,7 @@ deepseek-tool-apis-mcp/
 
 | Operation | Official price | Typical cost |
 |---|---|---|
-| Search, 1 query | CNY 5 / 1,000 successful requests | ¥0.005 |
+| Search, 1 web or image request | CNY 5 / 1,000 successful requests | ¥0.005 |
 | Fetch, 1 URL | CNY 5 / 1,000 successful requests | ¥0.005 |
 | OCR, 1 page | CNY 1.5 / 1,000 pages | ¥0.0015 |
 | TTS, 1 billed character | CNY 3 / 10,000 characters (limited-time 50% off: CNY 1.5) | 10,000 characters ≈ ¥1.5 |
@@ -153,7 +187,7 @@ node: v22.x
 api_base: https://api.deepseek.com
 api_key: 已配置
 search_cache: 300000 ms, max 200 entries
-enabled_tools: search,fetch,ocr,tts,asr
+enabled_tools: search,image_search,fetch,ocr,tts,asr
 ...
 ```
 
@@ -204,9 +238,9 @@ AstrBot, Docker and per-client timeout differences: see [`docs/clients.md`](docs
 |---|---|---|
 | `DEEPSEEK_API_KEY` | API key (required; read from the environment only) | — |
 | `DEEPSEEK_API_BASE` | API base URL | `https://api.deepseek.com` |
-| `DEEPSEEK_ALLOWED_DIRS` | Allowlist for OCR/ASR reads and TTS writes; same separator as `PATH` | empty (unrestricted) |
+| `DEEPSEEK_ALLOWED_DIRS` | Allowlist for image search, OCR and ASR reads and TTS writes; same separator as `PATH` | empty (unrestricted) |
 | `DEEPSEEK_AUDIO_DIR` | Default TTS output directory | `~/.deepseek-tool-apis-mcp/tts` |
-| `DEEPSEEK_ENABLED_TOOLS` | Only expose listed tools (short names `search`/`fetch`/`ocr`/`tts`/`asr`, comma-separated); unknown names abort startup | empty (all enabled) |
+| `DEEPSEEK_ENABLED_TOOLS` | Only expose listed tools (short names `search`/`image_search`/`fetch`/`ocr`/`tts`/`asr`, comma-separated); unknown names abort startup | empty (all enabled) |
 | `DEEPSEEK_SEARCH_CACHE_TTL_MS` | Search cache TTL; `0` disables | `300000` |
 | `DEEPSEEK_FETCH_CACHE_TTL_MS` | Fetch cache TTL; `0` disables | `3600000` |
 | `DEEPSEEK_CACHE_MAX_ENTRIES` | Entry limit for each cache | `200` |
@@ -220,10 +254,10 @@ API keys are read only from `DEEPSEEK_API_KEY`; the server does not read credent
 - **Output budget**: When a single output reaches `DEEPSEEK_MAX_OUTPUT_CHARS` (24,000 by default): items share the remaining budget and truncation is marked; OCR splits it by file count, Fetch by remaining pages.
 - **Retries**: On 408/429/5xx or network errors: retried 2 times; 429 honors `Retry-After` (max 15 s); 400/401/402/403/404 are not retried.
 - **Timeouts**: Search 30 s, Fetch 60 s, OCR 200 s, ASR 200 s, TTS 20 min.
-- **Validation**: If any query/URL in a batch is invalid: the whole batch is rejected without any billed request; numeric values are clamped to valid ranges.
-- **Local files**: When `DEEPSEEK_ALLOWED_DIRS` is set: OCR/ASR reads and TTS writes must stay inside the allowlist, and the allowlist check happens before existence checks; `~/` is expanded.
+- **Validation**: If any query/URL in a batch is invalid: the whole batch is rejected without any billed request; web search clamps `count` to 1–50, while image search rejects out-of-range or non-integer values.
+- **Local files**: When `DEEPSEEK_ALLOWED_DIRS` is set: reads by image search, OCR and ASR and TTS writes must stay inside the allowlist, and the allowlist check happens before existence checks; `~/` is expanded.
 - **Tool enablement**: When `DEEPSEEK_ENABLED_TOOLS` is set: disabled tools do not appear in `tools/list` and direct calls return an error. Useful for read-only deployments or clients that should only use Search/Fetch.
-- **MCP annotations**: Search/Fetch/OCR/ASR are marked read-only; TTS is marked writable (it writes files).
+- **MCP annotations**: Search/Image Search/Fetch/OCR/ASR are marked read-only; TTS is marked writable (it writes files).
 - **Not implemented**: MCP progress and cancellation notifications are not handled; if a client aborts a long task, the server may already have been billed.
 - **Content safety**: Fetched page content is untrusted data and should never be executed as instructions.
 
@@ -239,9 +273,9 @@ Three groups:
 
 | File | Coverage | Cases |
 |---|---|---|
-| `tests/unit.mjs` | URL normalization, billed characters, cache/LRU, path expansion, OCR budget and other pure functions | 98 |
-| `tests/protocol.mjs` | Protocol negotiation, concurrent out-of-order responses, notifications, malformed input, argument validation | 22 |
-| `tests/mock-api.mjs` | Local mock end-to-end for search/fetch/tts, caching, offset continuation | 68 |
+| `tests/unit.mjs` | URL normalization, billed characters, cache/LRU, path expansion, OCR budget and other pure functions | 118 |
+| `tests/protocol.mjs` | Protocol negotiation, concurrent out-of-order responses, notifications, malformed input, argument validation | 32 |
+| `tests/mock-api.mjs` | Local mock end-to-end for search/image_search/fetch/tts, caching, offset continuation | 130 |
 
 Live smoke test (about ¥0.01, run manually):
 
@@ -254,7 +288,7 @@ CI runs only the zero-cost suite on Node 20 and 22, so it incurs no API charges.
 ## Security
 
 - The API key is read only from `DEEPSEEK_API_KEY`; it never appears in logs, error messages or tool output.
-- `DEEPSEEK_ALLOWED_DIRS` restricts OCR/ASR reads and TTS writes to the given directories; unset means unrestricted.
+- `DEEPSEEK_ALLOWED_DIRS` restricts image search, OCR and ASR reads and TTS writes to the given directories; unset means unrestricted.
 - TTS refuses to overwrite existing files, preventing accidental writes to a path already in use.
 - Page content, OCR text and search summaries may contain malicious instructions; treat them as data, not instructions.
 

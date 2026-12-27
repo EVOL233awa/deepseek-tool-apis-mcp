@@ -2,6 +2,13 @@
 
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/2.0.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- `deepseek_image_search`：用文字、图片 URL、本地文件或 Base64 搜图，可限定图片区域并附加检索词。返回来源页、图片链接和可选图文正文。默认启用；如使用 `DEEPSEEK_ENABLED_TOOLS` 白名单，请加入 `image_search`。原有 `search` 仍只搜索网页。
+- 本地搜图文件受 `DEEPSEEK_ALLOWED_DIRS` 限制。指定搜索区域时，仍会将整张图片上传到配置的 API。
+
 ## [1.0.0] - 2026-11-23
 
 首个公开版本。

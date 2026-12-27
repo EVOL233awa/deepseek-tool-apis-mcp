@@ -41,7 +41,7 @@ Claude Desktop、Claude Code、Cursor、Cline、LibreChat 等客户端都使用�
 
 ## 工具启停
 
-`DEEPSEEK_ENABLED_TOOLS` 接受逗号分隔的短名 `search`/`fetch`/`ocr`/`tts`/`asr`，未设置时全部启用。出现未知名称会让进程启动失败，避免拼错后静默暴露全部工具。在 `env` 中按需追加：
+`DEEPSEEK_ENABLED_TOOLS` 接受逗号分隔的短名 `search`/`image_search`/`fetch`/`ocr`/`tts`/`asr`，未设置时全部启用。出现未知名称会让进程启动失败，避免拼错后静默暴露全部工具。在 `env` 中按需追加：
 
 ```json
 {
@@ -49,6 +49,8 @@ Claude Desktop、Claude Code、Cursor、Cline、LibreChat 等客户端都使用�
   "DEEPSEEK_ENABLED_TOOLS": "search,fetch"
 }
 ```
+
+上例只启用网页搜索和抓取。要搜图，改为 `search,image_search,fetch`。`image.file` 会将整张本地图片上传给 API，建议同时配置 `DEEPSEEK_ALLOWED_DIRS`。
 
 被禁用的工具不会出现在 `tools/list`，直接调用会返回 `isError` 与当前启用列表。受限环境（只读、客户端超时较短）建议只开实际用到的工具。
 
@@ -87,7 +89,7 @@ AstrBot 的 `agent.config.misc.tool_call_timeout` 默认 **120 秒**，会作为
 
 | 工具 | server 侧超时 | 在 AstrBot 默认 120 s 下 |
 |---|---|---|
-| `deepseek_search` / `deepseek_fetch` | 30 s / 60 s | 正常 |
+| `deepseek_search`、`deepseek_image_search` / `deepseek_fetch` | 30 s / 60 s | 正常 |
 | `deepseek_asr` | 200 s | 短音频正常，接近上限会先被掐断 |
 | `deepseek_ocr` | 200 s | 长文档会被掐断 |
 | `deepseek_tts` | 20 min | 长文本会被掐断 |
@@ -111,7 +113,7 @@ docker run -i --rm \
 ```
 
 - stdio 服务必须带 `-i`，否则容器拿不到 MCP 输入。
-- OCR/ASR 的文件路径是**容器内路径**；宿主目录要通过 `-v` 挂载进来，并把容器内路径传给工具。
+- 图片搜索、OCR/ASR 的文件路径是**容器内路径**；宿主目录要通过 `-v` 挂载进来，并把容器内路径传给工具。
 - TTS 输出目录建议挂载到宿主，便于播放。
 
 ## 验证接入
@@ -126,6 +128,7 @@ docker run -i --rm \
 
 | 工具 | 超时 | 说明 |
 |---|---|---|
+| `deepseek_image_search` | 30 s | 本地图片上传时间计入请求超时 |
 | `deepseek_search` | 30 s | 单次搜索通常 1 s 内 |
 | `deepseek_fetch` | 60 s | 目标站点慢时会用到 |
 | `deepseek_ocr` | 200 s | 官方总时长 180 s，留 20 s 余量 |

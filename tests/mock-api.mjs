@@ -2,7 +2,7 @@
 // 用法：node mock-api.mjs <server.mjs>
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -55,6 +55,34 @@ function searchResponse(query) {
   return { results: [{ title: `T ${query}`, url: `https://example.com/${encodeURIComponent(query)}`, rerank_score: 1.5, summary: `summary ${query}` }] };
 }
 
+function imageResponse({ type, query, need_content, image, count }) {
+  if (query === "empty") return { type, results: [] };
+  if (query === "error200") return { error: { message: `mock failure ${image?.base64 ?? ""}` } };
+  // 同一来源页的不同图片，后项分数更高；不能沿用网页搜索的去重、重排逻辑。
+  const results = [
+    {
+      image: { originurl: "https://example.com/original.jpg", image_alt: "alt-first",
+        url: "https://example.com/temp.jpg", thumbnail_url: "https://example.com/thumb.jpg" },
+      url: "https://example.com/gallery", title: "gallery-first", summary: "summary-first", snippet: "snippet-first",
+      rerank_score: 0.1, authority: 2, date: "2026-01-01", site_name: "mock-gallery",
+      content: need_content ? [
+        { type: "text", text: "before-picture" },
+        { type: "image", img_url: "https://example.com/inline.jpg", img_alt: "inline-alt" },
+        { type: "text", text: "after-picture" },
+      ] : [],
+    },
+    {
+      image: { image_alt: "alt-second", url: null, thumbnail_url: null },
+      url: "https://example.com/gallery", title: "gallery-second", rerank_score: 0.9,
+    },
+  ];
+  if (image?.base64) {
+    results[0].summary = `echo ${image.base64}`;
+    results[0].snippet = `data:image/png;base64,${image.base64}`;
+  }
+  return { type, results: results.slice(0, count) };
+}
+
 function fetchResponse(url) {
   if (url === "https://example.com/long") return { title: "Long", content: LONG };
   if (url === "https://example.com/ellipsis") return { title: "Ellipsis", content: "abc…" };
@@ -76,7 +104,7 @@ const server = createServer((req, res) => {
   req.on("end", () => {
     let body = {};
     try { body = raw ? JSON.parse(raw) : {}; } catch { body = { __parseError: raw }; }
-    requests.push({ path: req.url, body, headers: req.headers });
+    requests.push({ method: req.method, path: req.url, body, headers: req.headers });
     if (req.url === "/v1/tools/tts") {
       const audio = Buffer.alloc(64, 1);
       res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": audio.length });
@@ -84,7 +112,7 @@ const server = createServer((req, res) => {
       return;
     }
     const spec = req.url === "/v1/tools/search"
-      ? searchResponse(body.query)
+      ? (["text_to_image", "image_to_image"].includes(body.type) ? imageResponse(body) : searchResponse(body.query))
       : req.url === "/v1/tools/fetch"
         ? fetchResponse(body.url)
         : { __status: 404, error: { message: "unknown path" } };
@@ -104,6 +132,9 @@ function startServer(env = {}) {
       DEEPSEEK_API_BASE: base,
       DEEPSEEK_API_KEY: "test-key",
       DEEPSEEK_ALLOWED_DIRS: "",
+      DEEPSEEK_ENABLED_TOOLS: "",
+      DEEPSEEK_SEARCH_CACHE_TTL_MS: "300000",
+      DEEPSEEK_CACHE_MAX_ENTRIES: "200",
       ...env,
     },
   });
@@ -161,7 +192,7 @@ function bodyOf(text) {
 
 console.log("\n【工具清单与标注】");
 const tools = (await call("tools/list", {})).result.tools;
-ok("返回 5 个工具", tools.length === 5, String(tools.length));
+ok("返回 6 个工具", tools.length === 6, String(tools.length));
 const searchTool = tools.find((tool) => tool.name === "deepseek_search");
 const ttsTool = tools.find((tool) => tool.name === "deepseek_tts");
 ok("search 标注 readOnly/openWorld", searchTool?.annotations?.readOnlyHint === true && searchTool?.annotations?.openWorldHint === true);
@@ -239,6 +270,124 @@ const afterFirstFetch = requests.length;
 const fetchCached = await fetchPages({ urls: [CACHE_URL] });
 ok("重复抓取不再请求", requests.length === afterFirstFetch);
 ok("缓存抓取有标记且 0 计费", txt(fetchCached).includes("（缓存）") && txt(fetchCached).includes("0 次成功抓取计费"), txt(fetchCached));
+
+console.log("\n【图片搜索：请求、结果顺序、计费与缓存隔离】");
+const imageSearch = (args, send = call) => send("tools/call", { name: "deepseek_image_search", arguments: args });
+async function freshImage(label, args, send = call) {
+  const before = requests.length;
+  const response = await imageSearch(args, send);
+  const request = requests[before];
+  ok(label, !isErr(response) && requests.length === before + 1 && request?.method === "POST" &&
+    request.path === "/v1/tools/search" && txt(response)?.includes("¥0.0050"));
+  return { body: request?.body ?? {}, text: txt(response) ?? "", response };
+}
+const query = "gallery";
+await search({ queries: [query], count: 10 });
+const byText = await freshImage("文搜图不复用相同参数的网页搜索缓存，按一次请求计费", { query });
+ok("文搜图类型与默认参数", byText.body.type === "text_to_image" && byText.body.query === query &&
+  byText.body.count === 10 && byText.body.need_content === false && !("image" in byText.body));
+ok("同来源页两图按上游顺序展示，允许缺失原图及空临时链接", byText.text.includes("gallery-first") &&
+  byText.text.indexOf("gallery-first") < byText.text.indexOf("gallery-second") && byText.text.includes("alt-second") &&
+  !/\b(?:null|undefined)\b/.test(byText.text));
+ok("图片链接和来源元数据保留", ["original.jpg", "temp.jpg", "thumb.jpg", "https://example.com/gallery", "alt-first",
+  "summary-first", "snippet-first", "mock-gallery", "2026-01-01"].every((part) => byText.text.includes(part)));
+const beforeRepeat = requests.length;
+const repeat = await imageSearch({ query });
+const webRepeat = await search({ queries: [query], count: 10 });
+ok("两种搜索各自命中且不重复计费", requests.length === beforeRepeat && txt(repeat).includes("¥0.0000") &&
+  txt(repeat).includes("gallery-first") && txt(webRepeat).includes("T gallery") && !txt(webRepeat).includes("gallery-first"));
+const url = "https://example.com/input.png";
+const byUrl = await freshImage("图片 URL 与文搜图缓存隔离", { query, image: { url } });
+ok("图搜图可附加 query", byUrl.body.type === "image_to_image" && byUrl.body.query === query && byUrl.body.image?.url === url);
+const region = { x_min: 0.25, y_min: 0, x_max: 1, y_max: 0.75 };
+const crop = await freshImage("不同裁剪区域独立请求", { query, image: { url, region } });
+ok("区域透传", Object.entries(region).every(([k, v]) => crop.body.image?.region?.[k] === v));
+await freshImage("不同 URL 不串缓存", { query, image: { url: "https://example.com/other.png" } });
+const longText = "𠀀".repeat(10000);
+const rich = await freshImage("两个文本参数各支持 10000 个 Unicode 码点", {
+  query: longText, ori_question: longText, count: 50, need_content: true, localization: "2001:db8::1",
+});
+ok("原问题、查询、数量、正文与 IPv6 透传", rich.body.query === longText && rich.body.ori_question === longText &&
+  rich.body.count === 50 && rich.body.need_content === true && rich.body.localization === "2001:db8::1");
+ok("图文正文按块保序", rich.text.includes("before-picture") && rich.text.includes("inline-alt") &&
+  rich.text.indexOf("before-picture") < rich.text.indexOf("https://example.com/inline.jpg") &&
+  rich.text.indexOf("https://example.com/inline.jpg") < rich.text.indexOf("after-picture"));
+const beforeEmpty = requests.length;
+const emptyImages = await imageSearch({ query: "empty" });
+await imageSearch({ query: "empty" });
+ok("空结果不计费且不缓存", isErr(emptyImages) && txt(emptyImages).includes("¥0.0000") && requests.length === beforeEmpty + 2);
+
+// 只构造签名，不读取真实图片；像素尺寸由上游验证。
+const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+const encoded = png.toString("base64");
+for (const [format, hex] of [["JPEG", "ffd8ffe00010"], ["GIF", "474946383961"], ["WebP", "524946460400000057454250"], ["PNG", png.toString("hex")]]) {
+  const base64 = Buffer.from(hex, "hex").toString("base64");
+  const result = await freshImage(`${format} 签名通过，不同图片独立请求`, { image: { base64 } });
+  ok(`${format} 原样透传，无 query、不回显数据`, result.body.type === "image_to_image" && !("query" in result.body) &&
+    result.body.image?.base64 === base64 && !JSON.stringify(result.response).includes(base64));
+}
+const beforeEcho = requests.length;
+const echoError = await imageSearch({ query: "error200", image: { base64: encoded } });
+ok("上游错误夹带上传数据时不回显", requests.length === beforeEcho + 1 && isErr(echoError) && !JSON.stringify(echoError).includes(encoded));
+
+console.log("\n【图片搜索：非法参数必须零请求】");
+async function rejectImage(label, args, send = call) {
+  const before = requests.length;
+  const response = await imageSearch(args, send);
+  ok(`本地拒绝：${label}`, isErr(response) && requests.length === before && !JSON.stringify(response).includes(encoded));
+}
+for (const [label, args] of [
+  ["缺少查询和图片", {}], ["空查询", { query: "" }], ["空白查询", { query: " \t", image: { url } }],
+  ["查询非字符串", { query: 1 }], ["查询超限", { query: longText + "字" }],
+  ["原问题超限", { query, ori_question: longText + "字" }], ["空白原问题", { query, ori_question: "\n" }],
+  ["非法 IP", { query, localization: "256.0.0.1" }], ["非布尔正文开关", { query, need_content: 1 }],
+  ...[0, 51, 1.5, "5"].map((count) => [`count=${count}`, { query, count }]),
+]) await rejectImage(label, args);
+for (const [label, image] of [
+  ["空对象", {}], ["多来源", { url, base64: encoded }], ["空来源与有效来源并存", { url, file: "" }],
+  ["无效区域", { url, region: { x_min: 0.9, x_max: 0.2 } }], ["相对路径", { file: "input.png" }],
+  ["非 HTTP", { url: "ftp://example.com/a" }], ["带凭据", { url: "https://u:p@example.com" }],
+  ["无 host", { url: "https://" }], ["超长 URL", { url: url + "a".repeat(8192) }],
+  ["空 base64", { base64: "" }], ["错误签名", { base64: "YWJj" }], ["缺少填充", { base64: encoded.slice(0, -1) }],
+  ["夹带空白", { base64: encoded + "\n" }], ["data URI", { base64: `data:image/png;base64,${encoded}` }],
+  ["URL-safe base64", { base64: "_9j_4AAQ" }],
+]) await rejectImage(label, { query, image });
+
+console.log("\n【图片搜索：文件上传与目录白名单】");
+const root = await realpath(await mkdtemp(join(tmpdir(), "ds-mcp-image-")));
+const allowed = join(root, "allowed");
+const outside = join(root, "allowed-other");
+const file = join(allowed, "input.png");
+const fixture = (path, data) => writeFile(path, data, { flag: "wx" });
+try {
+  await mkdir(allowed);
+  await mkdir(outside);
+  await fixture(file, png);
+  await fixture(join(outside, "input.png"), png);
+  await fixture(join(allowed, "empty.png"), "");
+  await fixture(join(allowed, "bad.png"), "not a PNG");
+  const large = join(allowed, "large.png");
+  await fixture(large, png);
+  await truncate(large, 32 * 1024 * 1024 + 1);
+  await symlink(outside, join(allowed, "link"), process.platform === "win32" ? "junction" : "dir");
+  const isolated = startServer({ DEEPSEEK_ALLOWED_DIRS: allowed, DEEPSEEK_ENABLED_TOOLS: "image_search" });
+  try {
+    const listed = (await isolated.call("tools/list", {})).result.tools;
+    ok("短名仅开启图片搜索", listed.length === 1 && listed[0].name === "deepseek_image_search");
+    const upload = await freshImage("白名单内文件可上传", { image: { file }, count: 1, localization: "192.0.2.1" }, isolated.call);
+    ok("文件转换为 base64，不传路径、不回显内容", upload.body.image?.base64 === encoded && upload.body.count === 1 &&
+      upload.body.localization === "192.0.2.1" && !("file" in upload.body.image) && !JSON.stringify(upload.response).includes(encoded));
+    for (const [label, path] of [
+      ["白名单外同前缀目录", join(outside, "input.png")], ["目录链接越界", join(allowed, "link", "input.png")],
+      ["文件不存在", join(allowed, "missing.png")], ["目录", allowed], ["文件超 32 MiB", large],
+      ["空文件", join(allowed, "empty.png")], ["伪造扩展名", join(allowed, "bad.png")],
+    ]) await rejectImage(label, { image: { file: path } }, isolated.call);
+  } finally {
+    isolated.stop();
+  }
+} finally {
+  await rm(root, { recursive: true, force: true });
+}
 
 console.log("\n【抓取：offset 续读】");
 const first = await fetchPages({ urls: ["https://example.com/long"], max_chars: 800 });
@@ -321,7 +470,7 @@ await writeFile(providerConfigPath, JSON.stringify({
       ],
     },
   },
-}));
+}), { flag: "wx" });
 const providerOnly = startServer({ DEEPSEEK_API_KEY: "", DEEPSEEK_PROVIDER_CONFIG: providerConfigPath });
 await providerOnly.call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "mock", version: "1" } });
 const beforeProvider = requests.length;
@@ -342,6 +491,7 @@ ok("白名单只暴露已启用工具",
 const beforeDisabled = requests.length;
 const disabledCall = await limited.call("tools/call", { name: "deepseek_fetch", arguments: { urls: ["https://example.com/long"] } });
 ok("调用被禁用工具返回明确错误", isErr(disabledCall) && txt(disabledCall).includes("DEEPSEEK_ENABLED_TOOLS"), txt(disabledCall));
+await rejectImage("只启用 search 时禁止图片搜索", { query: "disabled" }, limited.call);
 ok("被禁用工具不产生 API 请求", requests.length === beforeDisabled);
 const enabledSearch = await limited.call("tools/call", { name: "deepseek_search", arguments: { queries: ["limited"] } });
 ok("白名单内工具仍可用", !isErr(enabledSearch) && txt(enabledSearch).includes("https://example.com/limited"), txt(enabledSearch));

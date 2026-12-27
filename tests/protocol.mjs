@@ -7,6 +7,7 @@ const child = spawn(process.execPath, [process.argv[2]], {
     ...process.env,
     DEEPSEEK_API_KEY: "test-key",
     DEEPSEEK_API_BASE: "http://127.0.0.1:1",
+    DEEPSEEK_ENABLED_TOOLS: "",
   },
 });
 let buffer = "";
@@ -74,6 +75,31 @@ ok("tools/list 两次一致", JSON.stringify(batch[1].result) === JSON.stringify
 ok("并发调用的参数错误被正常返回", batch[2].result?.isError === true, JSON.stringify(batch[2].result));
 ok("乱序响应不串号", seen.every((m) => m.jsonrpc === "2.0"));
 console.log(`    并发耗时 ${Date.now() - t0} ms，收到 ${seen.length} 条响应`);
+
+console.log("\n【图片搜索工具协议】");
+const tools = batch[1].result?.tools ?? [];
+ok("图片搜索紧随网页搜索", tools[0]?.name === "deepseek_search" && tools[1]?.name === "deepseek_image_search");
+const imageTool = tools.find((tool) => tool.name === "deepseek_image_search");
+ok("图片搜索标注只读、开放世界", imageTool?.annotations?.readOnlyHint === true && imageTool?.annotations?.openWorldHint === true);
+const schema = imageTool?.inputSchema;
+const props = schema?.properties ?? {};
+ok("文搜图和以图搜图均可用", !schema?.required?.includes("query") && !schema?.required?.includes("image") && props.image?.type === "object");
+ok("两个文本参数均声明字符范围", [props.query, props.ori_question].every((field) =>
+  field?.type === "string" && field.minLength === 1 && field.maxLength === 10000));
+ok("数量、正文和本地化参数类型", props.count?.type === "integer" && props.count.minimum === 1 && props.count.maximum === 50 &&
+  props.need_content?.type === "boolean" && props.localization?.type === "string");
+const imageProps = props.image?.properties ?? {};
+ok("三种图片来源声明为互斥选项", ["url", "file", "base64"].every((key) => imageProps[key]?.type === "string" &&
+  props.image.oneOf?.some((option) => option.required?.length === 1 && option.required[0] === key)));
+const countOnly = await call("tools/call", { name: "deepseek_image_search", arguments: { count: 1 } });
+ok("只给数量时提示需要查询词", countOnly.result?.isError === true && countOnly.result.content[0].text.includes("query"));
+ok("数量和正文默认值", props.count?.default === 10 && props.need_content?.default === false);
+ok("区域坐标声明为 [0,1] 数值", ["x_min", "y_min", "x_max", "y_max"].every((key) => {
+  const field = imageProps.region?.properties?.[key];
+  return field?.type === "number" && field.minimum === 0 && field.maximum === 1;
+}));
+const missingImageArgs = await call("tools/call", { name: "deepseek_image_search" });
+ok("缺少图片与查询返回工具错误", missingImageArgs.result?.isError === true);
 
 console.log("\n【通知与畸形输入】");
 const before = seen.length;

@@ -1,17 +1,18 @@
 #!/usr/bin/env node
-// DeepSeek 独立 Search / Fetch / OCR / TTS / ASR API 的 MCP 桥（stdio，零依赖）。
+// DeepSeek 独立 Search / Image Search / Fetch / OCR / TTS / ASR API 的 MCP 桥（stdio，零依赖）。
 // 接口：POST https://api.deepseek.com/v1/tools/{search,fetch,ocr,tts,asr}，均不调用对话模型。
 // 计费：Search/Fetch 5 元/1000 次成功请求；OCR 1.5 元/1000 页；TTS 3 元/万计费字符；ASR 0.78 元/小时。
 
 import { openAsBlob } from "node:fs";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { isIP } from "node:net";
 
 const API_BASE = (process.env.DEEPSEEK_API_BASE ?? "https://api.deepseek.com").replace(/\/+$/, "");
 // 可选白名单：留空表示不限制（默认行为不变）。分隔符与 PATH 一致（Windows 用 `;`）。
-// 设置后 OCR/ASR 的本地文件必须落在其中某一目录内，防止被诱导读取任意路径。
+// 设置后图片搜索/OCR/ASR 的本地文件必须落在其中某一目录内，防止被诱导读取任意路径。
 const ALLOWED_DIRS = (process.env.DEEPSEEK_ALLOWED_DIRS ?? "")
   .split(delimiter)
   .map((entry) => entry.trim())
@@ -37,7 +38,7 @@ function assertInsideAllowedDirs(target, label) {
 const API_KEY = (process.env.DEEPSEEK_API_KEY ?? "").trim();
 
 const PROJECT_NAME = "deepseek-tool-apis-mcp";
-const SERVER_INFO = { name: "deepseek-tool-apis", title: "DeepSeek Tool APIs MCP (Search / Fetch / OCR / TTS / ASR)", version: "1.0.0" };
+const SERVER_INFO = { name: "deepseek-tool-apis", title: "DeepSeek Tool APIs MCP (Search / Image Search / Fetch / OCR / TTS / ASR)", version: "1.0.0" };
 const USER_AGENT = `${PROJECT_NAME}/${SERVER_INFO.version}`;
 const SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const SEARCH_TIMEOUT_MS = 30_000;
@@ -67,6 +68,10 @@ const MIN_BLOCK_CHARS = 400;
 const DEFAULT_PER_ITEM_CHARS = 1_200;
 const MAX_CONTENT_CHARS = 6_000;
 const MAX_QUERY_CHARS = 128;
+const IMAGE_QUERY_CHARS = 10_000;
+const IMAGE_MAX_BYTES = 32 * 1024 * 1024;
+const IMAGE_BASE64_CHARS = Math.ceil(IMAGE_MAX_BYTES / 3) * 4;
+const REGION_DEFAULTS = { x_min: 0, y_min: 0, x_max: 1, y_max: 1 };
 const MAX_URL_CHARS = 8_192;
 // 进程内 TTL + LRU 缓存：只省掉重复计费的 Search/Fetch 请求，不落盘、不跨进程。
 // 对应 TTL 设为 0 即关闭该缓存；max entries 同时约束两个缓存。
@@ -359,6 +364,78 @@ function requireUrls(args) {
   if (urls.length > 10) throw new Error(`urls 最多 10 条，收到 ${urls.length} 条`);
   // 全部校验通过后才发请求，避免批次中途失败时已付出的部分计费白扔。
   return urls.map(validateFetchUrl);
+}
+
+function parseImageRegion(region) {
+  if (region === undefined) return undefined;
+  if (!region || typeof region !== "object" || Array.isArray(region)
+      || Object.keys(region).some((key) => !Object.hasOwn(REGION_DEFAULTS, key))) {
+    throw new Error("image.region 必须是仅含 x_min、y_min、x_max、y_max 坐标的对象");
+  }
+  const rect = { ...REGION_DEFAULTS, ...region };
+  if (Object.values(rect).some((n) => !Number.isFinite(n) || n < 0 || n > 1)) {
+    throw new Error("image.region 坐标必须是 [0, 1] 内的数值");
+  }
+  if (rect.x_min >= rect.x_max || rect.y_min >= rect.y_max) {
+    throw new Error("image.region 必须有正面积：x_min < x_max 且 y_min < y_max");
+  }
+  return rect;
+}
+
+function checkImageSize(size) {
+  if (!size) throw new Error("图片数据不能为空");
+  if (size > IMAGE_MAX_BYTES) throw new Error("图片大小超过 32 MiB 上限");
+}
+
+async function readSearchImage(file) {
+  if (!isAbsolute(file)) throw new Error("image.file 必须是绝对路径");
+  const path = resolve(file);
+  assertInsideAllowedDirs(path, "image.file");
+  const actual = await realpath(path).catch(() => null);
+  if (!actual) throw new Error("image.file 不存在或无法解析");
+  // 先查传入路径，再查符号链接或目录联接的真实目标，只读取已检查的目标。
+  assertInsideAllowedDirs(actual, "image.file");
+  const info = await stat(actual);
+  if (!info.isFile()) throw new Error("image.file 必须是普通文件");
+  checkImageSize(info.size);
+  return readFile(actual);
+}
+
+async function prepareSearchImage(image) {
+  const sources = ["url", "file", "base64"];
+  if (!image || typeof image !== "object" || Array.isArray(image)
+      || Object.keys(image).some((key) => key !== "region" && !sources.includes(key))
+      || sources.filter((key) => Object.hasOwn(image, key)).length !== 1) {
+    throw new Error("image.url、image.file、image.base64 必须三选一，可附带 region");
+  }
+  const region = parseImageRegion(image.region);
+  if (Object.hasOwn(image, "url")) {
+    const url = typeof image.url === "string" ? image.url.trim() : "";
+    if (url.length > 2 * MAX_URL_CHARS) throw new Error(`image.url 超过 ${MAX_URL_CHARS} 字符`);
+    try {
+      return { url: validateFetchUrl(url), region };
+    } catch {
+      throw new Error(`image.url 必须是含 host 的 HTTP/HTTPS 地址，不能携带用户名或密码，最多 ${MAX_URL_CHARS} 字符`);
+    }
+  }
+  let bytes;
+  if (Object.hasOwn(image, "file")) {
+    if (typeof image.file !== "string") throw new Error("image.file 必须是绝对路径");
+    bytes = await readSearchImage(expandHome(image.file.trim()));
+  } else {
+    const value = image.base64;
+    if (typeof value !== "string" || !value) throw new Error("image.base64 必须是非空字符串");
+    if (value.length > IMAGE_BASE64_CHARS) throw new Error("图片大小超过 32 MiB 上限");
+    // Node 解码器会容忍空白、URL-safe 字母和缺失的填充；回编码比对只接受标准形式。
+    bytes = Buffer.from(value, "base64");
+    if (bytes.toString("base64") !== value) throw new Error("image.base64 必须是纯标准 base64，不含 data URI 前缀或空白");
+  }
+  checkImageSize(bytes.length);
+  const magic = bytes.toString("hex", 0, 12);
+  if (!/^(?:ffd8ff|89504e470d0a1a0a|47494638(?:37|39)61|52494646.{8}57454250)/.test(magic)) {
+    throw new Error("图片文件签名不匹配，仅支持 JPEG、PNG、GIF、WebP");
+  }
+  return { base64: image.base64 ?? bytes.toString("base64"), region };
 }
 
 const OCR_MIME_BY_EXT = {
@@ -867,8 +944,7 @@ async function runSearch(args) {
   if (failures.length > 0) notes.push(`${failures.length} 个查询无结果或失败`);
   const header = `搜索 ${queries.length} 个查询，去重后 ${ordered.length} 条结果`
     + (notes.length > 0 ? `（${notes.join("；")}）` : "");
-  const cacheNote = cacheHits > 0 ? `（${cacheHits} 个查询命中缓存，未计费）` : "";
-  const costLine = `本次按 ${billedRequests} 次成功请求计费 约 ${yuan(billedRequests * PRICE.perRequest)}${cacheNote}`;
+  const costLine = searchCostLine(billedRequests, cacheHits);
   const reminder = "REMINDER: 需要引用来源时，请包含本次返回的 URL 作为 markdown 链接。";
   if (ordered.length === 0) {
     // 一条结果都没拿到时给引用提醒毫无意义，只保留失败原因。
@@ -898,6 +974,112 @@ async function runSearch(args) {
   parts.push(...blocks);
   parts.push("", reminder);
   return { text: parts.join("\n"), failed: false };
+}
+
+function searchCostLine(billedRequests, cacheHits) {
+  const cacheNote = cacheHits > 0 ? `（${cacheHits} 个查询命中缓存，未计费）` : "";
+  return `本次按 ${billedRequests} 次成功请求计费 约 ${yuan(billedRequests * PRICE.perRequest)}${cacheNote}`;
+}
+
+function formatImageResults(results, inputBase64) {
+  // 仅缓存预算内的展示文本，不保留原始响应或回传的请求图片。
+  const safe = (value) => typeof value === "string" && !/data:image\//i.test(value)
+    && !(inputBase64 && value.includes(inputBase64)) ? value.trim() : "";
+  const lines = [];
+  let remaining = MAX_OUTPUT_CHARS - 200; // 为标题、费用（含缓存提示）及截断说明留空间。
+  function add(line) {
+    if (line.length + 1 > remaining) return false;
+    lines.push(line);
+    remaining -= line.length + 1;
+    return true;
+  }
+  function link(label, value) {
+    const url = safe(value);
+    return !/^https?:\/\//i.test(url) || add(`   ${label}: ${url}`);
+  }
+  function render(item, index) {
+    const image = item?.image;
+    if (!add(`\n${index}. ${clip(safe(item?.title), 160) || "（无标题）"}`)
+        || !link("原图", image?.originurl) || !link("图片", image?.url)
+        || !link("缩略图", image?.thumbnail_url) || !link("来源", item?.url)) return false;
+    const meta = [safe(item?.site_name), safe(item?.date)];
+    if (Number.isFinite(item?.rerank_score)) meta.push(`score ${item.rerank_score.toFixed(2)}`);
+    if (Number.isFinite(item?.authority)) meta.push(`authority ${item.authority}`);
+    if (meta.some(Boolean) && !add(`   ${meta.filter(Boolean).join(" · ")}`)) return false;
+    for (const [label, value] of [["图片描述", image?.image_alt], ["摘要", item?.summary], ["片段", item?.snippet]]) {
+      const text = clip(safe(value), DEFAULT_PER_ITEM_CHARS);
+      if (text && !add(`   ${label}: ${text}`)) return false;
+    }
+    if (Array.isArray(item?.content)) {
+      for (const block of item.content) {
+        if (block?.type === "text") {
+          const text = clip(safe(block.text), MAX_CONTENT_CHARS);
+          if (text && !add(`   正文: ${text}`)) return false;
+        } else if (block?.type === "image") {
+          if (!link("正文图片", block.img_url)) return false;
+          const alt = clip(safe(block.img_alt), 240);
+          if (alt && !add(`   图片描述: ${alt}`)) return false;
+        }
+      }
+    }
+    return true;
+  }
+  for (const [i, item] of results.entries()) {
+    if (!render(item, i + 1)) {
+      lines.push(`（已截断：输出预算用尽，第 ${i + 1} 条起未完整显示）`);
+      break;
+    }
+  }
+  return lines.join("\n");
+}
+
+async function runImageSearch(args) {
+  assertApiKey();
+  const { count = 10, need_content = false, image } = args;
+  if (!Number.isInteger(count) || count < 1 || count > 50) throw new Error("count 必须是 1–50 的整数");
+  if (typeof need_content !== "boolean") throw new Error("need_content 必须是布尔值");
+  const type = image === undefined ? "text_to_image" : "image_to_image";
+  const payload = { type, count, need_content };
+  for (const key of ["query", "ori_question"]) {
+    const value = args[key];
+    if (value === undefined && (key === "ori_question" || image !== undefined)) continue;
+    if (typeof value !== "string" || !value.trim() || value.length > 2 * IMAGE_QUERY_CHARS || [...value].length > IMAGE_QUERY_CHARS) {
+      throw new Error(`${key} 必须是 1–${IMAGE_QUERY_CHARS} 个 Unicode 字符的非空白字符串`);
+    }
+    payload[key] = value.trim();
+  }
+  if (args.localization !== undefined) {
+    const address = parseLocalization(args.localization);
+    if (!address) throw new Error("localization 必须是合法 IP 地址");
+    payload.localization = address;
+  }
+  if (image !== undefined) payload.image = await prepareSearchImage(image);
+  const key = `${type}:${createHash("sha256").update(JSON.stringify(payload)).digest("hex")}`;
+  let entry = searchCache.get(key);
+  const hit = entry !== undefined;
+  if (!hit) {
+    let response;
+    try {
+      response = await apiPostJson("/v1/tools/search", payload, { timeoutMs: SEARCH_TIMEOUT_MS });
+    } catch (error) {
+      // HTTP、非 JSON 和 200 error 的正文都可能包含上传数据，不能透传原文。
+      if (error?.name === "TimeoutError" || error?.name === "AbortError") throw new Error("图片搜索请求超时，请稍后重试");
+      const status = /^HTTP (\d{3}):/.exec(error?.message)?.[1];
+      if (!status) throw new Error("图片搜索请求失败，网络异常或接口响应无效");
+      const hint = {
+        401: "身份验证失败，请检查 API Key 配置",
+        402: "账户余额不足，请检查账户余额",
+        429: "请求过于频繁，请稍后重试",
+      }[status] ?? (status.startsWith("5") ? "服务端异常，请稍后重试" : "请检查图片格式、尺寸和请求参数");
+      throw new Error(`图片搜索请求失败（HTTP ${status}）：${hint}`);
+    }
+    if (!Array.isArray(response?.results)) throw new Error("图片搜索响应缺少 results 数组");
+    if (!response.results.length) return { text: `图片搜索（${type}）无结果（无结果不计费）\n${searchCostLine(0, 0)}`, failed: true };
+    entry = { count: response.results.length, body: formatImageResults(response.results, payload.image?.base64) };
+    searchCache.set(key, entry);
+  }
+  const header = `图片搜索（${type}）共 ${entry.count} 条结果，图片和缩略图临时链接有效期 7 天`;
+  return { text: [header, searchCostLine(hit ? 0 : 1, hit ? 1 : 0), entry.body].join("\n"), failed: false };
 }
 
 async function runFetch(args) {
@@ -1017,6 +1199,40 @@ const TOOLS = [
     },
   },
   {
+    name: "deepseek_image_search",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    title: "DeepSeek 图片搜索",
+    description: "提供 query 以文搜图，或提供 image 以图搜图（可附 query 和 image.region）。本地文件会上传至 DeepSeek。支持 JPEG、PNG、GIF、WebP，最大 32 MiB，尺寸由服务端校验。按原顺序返回图片及来源，临时图片和缩略图链接有效期 7 天，可能缺失。5 元/1000 次成功请求，无结果不计费。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: IMAGE_QUERY_CHARS, pattern: "\\S", description: "搜索词；未提供 image 时必填。" },
+        image: {
+          type: "object",
+          properties: {
+            url: { type: "string", minLength: 1, maxLength: MAX_URL_CHARS, description: "HTTP/HTTPS 图片 URL，不含用户名或密码。" },
+            file: { type: "string", minLength: 1, description: "本地图片绝对路径，受 DEEPSEEK_ALLOWED_DIRS 限制。" },
+            base64: { type: "string", minLength: 1, maxLength: IMAGE_BASE64_CHARS, description: "纯标准 base64，不含 data URI 前缀或空白。" },
+            region: {
+              type: "object",
+              description: "归一化搜索区域，默认整图，须满足 x_min < x_max 且 y_min < y_max。",
+              properties: Object.fromEntries(Object.entries(REGION_DEFAULTS).map(([name, value]) =>
+                [name, { type: "number", minimum: 0, maximum: 1, default: value }])),
+              additionalProperties: false,
+            },
+          },
+          oneOf: [{ required: ["url"] }, { required: ["file"] }, { required: ["base64"] }],
+          additionalProperties: false,
+        },
+        count: { type: "integer", minimum: 1, maximum: 50, default: 10 },
+        need_content: { type: "boolean", default: false, description: "同时返回来源页面的图文正文。" },
+        ori_question: { type: "string", minLength: 1, maxLength: IMAGE_QUERY_CHARS, pattern: "\\S", description: "用户原始问题。" },
+        localization: { type: "string", description: "用于本地化排序的 IPv4 或 IPv6 地址。" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "deepseek_fetch",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     title: "DeepSeek 网页抓取",
@@ -1106,6 +1322,7 @@ const TOOLS = [
 
 const HANDLERS = {
   deepseek_search: runSearch,
+  deepseek_image_search: runImageSearch,
   deepseek_fetch: runFetch,
   deepseek_ocr: runOcr,
   deepseek_tts: runTts,
@@ -1114,9 +1331,10 @@ const HANDLERS = {
 
 // 工具启停：逗号分隔的短名白名单，未设置时全部启用。
 // 只影响暴露面，不改变计费；白名单内拼错名称会让启动失败，避免「想只开 search，结果全部暴露」。
-const TOOL_NAMES = ["search", "fetch", "ocr", "tts", "asr"];
+const TOOL_NAMES = ["search", "image_search", "fetch", "ocr", "tts", "asr"];
 const TOOL_SUMMARIES = {
   search: "deepseek_search 多查询并行去重",
+  image_search: "deepseek_image_search 以文搜图或以图搜图",
   fetch: "deepseek_fetch 读网页正文",
   ocr: "deepseek_ocr 识别本地文档",
   tts: "deepseek_tts 合成语音",
@@ -1231,10 +1449,10 @@ const HELP_TEXT = `DeepSeek Tool APIs MCP — 把 DeepSeek 官方独立 Tool API
 环境变量:
   DEEPSEEK_API_KEY                 必需；只从环境变量读取
   DEEPSEEK_API_BASE                默认 https://api.deepseek.com
-  DEEPSEEK_ALLOWED_DIRS            OCR/ASR 读取与 TTS 写入的本地目录白名单
+  DEEPSEEK_ALLOWED_DIRS            图片搜索/OCR/ASR 读取与 TTS 写入的本地目录白名单
   DEEPSEEK_AUDIO_DIR               TTS 默认输出目录
-  DEEPSEEK_ENABLED_TOOLS           启用的工具，逗号分隔（search,fetch,ocr,tts,asr）；默认全部
-  DEEPSEEK_SEARCH_CACHE_TTL_MS     Search 缓存 TTL，默认 300000；0 关闭
+  DEEPSEEK_ENABLED_TOOLS           启用的工具，逗号分隔（${TOOL_NAMES.join(",")}）；默认全部
+  DEEPSEEK_SEARCH_CACHE_TTL_MS     网页和图片搜索共享缓存 TTL，默认 300000；0 关闭
   DEEPSEEK_FETCH_CACHE_TTL_MS      Fetch 缓存 TTL，默认 3600000；0 关闭
   DEEPSEEK_CACHE_MAX_ENTRIES       缓存条数上限，默认 200
   DEEPSEEK_MAX_OUTPUT_CHARS        单次输出预算，默认 24000`;

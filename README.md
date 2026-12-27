@@ -4,13 +4,13 @@
 
 把 DeepSeek 独立工具接口封装成 MCP 工具，供 AI 客户端调用。
 
-`v1.0.0` · Node.js ≥ 20 · 零运行时依赖 · MCP stdio
+`v1.0.0` + [未发布变更](CHANGELOG.md#unreleased) · Node.js ≥ 20 · 零运行时依赖 · MCP stdio
 
 ![CI](https://github.com/EVOL233awa/deepseek-tool-apis-mcp/actions/workflows/ci.yml/badge.svg)
 
 > 非官方项目，与 DeepSeek 无隶属关系；接口条款与价格以 [DeepSeek 官方文档](https://api-docs.deepseek.com/) 为准。
 >
-> **每次调用真实计费，没有免费额度。** 走的是独立 Search/Fetch/OCR/TTS/ASR 接口，不是模型内服务端工具，因而不享受“工具调用不计费”的政策。
+> **独立 API 按实际用量计费，缓存命中不收费。** 走的是独立 Search/Fetch/OCR/TTS/ASR 接口，不是模型内服务端工具，因而不享受“工具调用不计费”的政策。
 
 ## 目录
 
@@ -27,7 +27,7 @@
 
 ## 为什么用它
 
-- **五个工具，一个进程**：Search、Fetch、OCR、TTS、ASR 都是无模型端点，可脱离对话轮次独立调用。
+- **六个工具，一个进程**：网页搜索、图片搜索、网页抓取、OCR、TTS、ASR 均可独立调用，不依赖对话模型。
 - **零运行时依赖**：单文件 `server.mjs`，只用 Node 内置模块；不需要 `npm install`。
 - **成本可见**：每次调用都回显「本次按 N 次/页计费 约 ¥X」，并区分成功、失败、缓存命中。
 - **重复调用不重复花钱**：Search 结果缓存 5 分钟、Fetch 正文缓存 60 分钟；相同查询在进程内命中缓存时直接返回，计费为 0。
@@ -39,6 +39,7 @@
 | 工具 | DeepSeek 端点 | 说明 |
 |---|---|---|
 | `deepseek_search` | `POST /v1/tools/search` | 1–10 条查询并行执行，跨查询按 URL 去重合并；返回标题、URL、分数、权威度、日期、摘要 |
+| `deepseek_image_search` | `POST /v1/tools/search` | 以文搜图或以图搜图，可指定局部区域；返回图片链接和来源页 |
 | `deepseek_fetch` | `POST /v1/tools/fetch` | 1–10 个网页并行抓取，返回 Markdown 正文；`offset` 支持长页面续读 |
 | `deepseek_ocr` | `POST /v1/tools/ocr` | PDF/DOC/DOCX/PPT/PPTX/图片，逐页文本；支持最多 5 个文件并行 |
 | `deepseek_tts` | `POST /v1/tools/tts` | 文字转语音（wav/pcm），音频落盘并返回路径 |
@@ -64,6 +65,39 @@
 - 同一 URL 被多个查询命中时合并为一条：分数取最高、摘要/正文取最长，并标注命中查询数。
 - `rerank_score ≥ 1.5` 标注「优质」；`authority ≥ 3` 标注「极权威」。
 
+### 图片搜索
+
+**v1.0.0 发布包不含此工具。** 使用更新后的源码并重启 MCP 服务。若已设置 `DEEPSEEK_ENABLED_TOOLS`，请在原列表中加入 `image_search`；单独启用 `search` 仍只提供网页搜索。
+
+`deepseek_image_search` 每次接受一条 `query`，或一张 `image` 和可选的辅助文字。以文搜图：
+
+```json
+{"query": "杭州西湖 雪景", "count": 5}
+```
+
+用公开图片 URL 搜图，无需提供文字：
+
+```json
+{"image": {"url": "https://api-docs.deepseek.com/img/chatbot_response_blocks_cn.webp"}, "count": 3}
+```
+
+用本地图片搜图，限定画面中间区域：
+
+```json
+{
+  "image": {
+    "file": "D:/pictures/lake.jpg",
+    "region": {"x_min": 0.2, "y_min": 0.2, "x_max": 0.8, "y_max": 0.8}
+  },
+  "query": "同一地点的秋景"
+}
+```
+
+- `image.file`、`image.url`、`image.base64` 三选一。**本地文件会整张上传到配置的 API，即使指定了区域**。可用 `DEEPSEEK_ALLOWED_DIRS` 限制读取目录。URL 由服务端获取；Base64 不带 `data:` 前缀。
+- 支持 JPEG、PNG、GIF（首帧）、WebP，最大 32 MiB，单边 10–8192 像素。`region` 使用 0–1 相对坐标，默认整图，最大坐标须大于对应最小坐标。
+- `query`、`ori_question` 各限 1–10000 个 Unicode 字符；`localization` 可传 IP。`count` 默认 10，范围 1–50。网页和图片搜索共用缓存配置，按搜索类型区分结果。
+- 返回来源页、摘要及可用的图片链接，不自动下载。`need_content: true` 按原顺序附上图文正文。原站图片地址可能缺失。临时原图和缩略图链接有效期为 7 天，请原样使用。详见[官方指南](https://api-docs.deepseek.com/zh-cn/guides/search/)。
+
 ### 抓取
 
 ```jsonc
@@ -71,7 +105,7 @@
 ```
 
 - 只接受含 host 的 HTTP/HTTPS URL，≤8192 字符，不能带用户名或密码。
-- 官方没有服务端分页：每次调用都会完整抓取并计费一次；`offset` 是客户端切片。
+- `offset` 在客户端切片。命中缓存时续读免费；未命中时重新抓取整页，取到正文才计费。
 - 截断时返回「续读用 offset: N」，该值可直接用于下一次调用；正文本身以省略号结尾不会误报截断。
 - `offset` 按 JavaScript UTF-16 码元计；中文正文与返回的续读值一致，含 emoji 时一个字符可能占 2 个码元。
 - 多 URL 时输出预算（默认 24,000 字符，可用 `DEEPSEEK_MAX_OUTPUT_CHARS` 调整）按剩余页面均摊，`max_chars` 仍作为单页上限。
@@ -106,7 +140,7 @@
 
 ```text
 deepseek-tool-apis-mcp/
-├── server.mjs              # 全部实现：MCP 协议 + 五个工具 + 缓存
+├── server.mjs              # 全部实现：MCP 协议 + 六个工具 + 缓存
 ├── tests/
 │   ├── unit.mjs            # 纯函数单测（零成本）
 │   ├── protocol.mjs        # 协议层测试（零成本）
@@ -124,7 +158,7 @@ deepseek-tool-apis-mcp/
 
 | 操作 | 官方单价 | 单次典型成本 |
 |---|---|---|
-| Search 1 个 query | 5 元/1000 次成功请求 | ¥0.005 |
+| Search 网页或图片搜索 1 次 | 5 元/1000 次成功请求 | ¥0.005 |
 | Fetch 1 个 URL | 5 元/1000 次成功请求 | ¥0.005 |
 | OCR 1 页 | 1.5 元/1000 页 | ¥0.0015 |
 | TTS 1 计费字符 | 3 元/万字符（限时 5 折 1.5） | 1 万字符 ≈ ¥1.5 |
@@ -153,7 +187,7 @@ node: v22.x
 api_base: https://api.deepseek.com
 api_key: 已配置
 search_cache: 300000 ms, max 200 entries
-enabled_tools: search,fetch,ocr,tts,asr
+enabled_tools: search,image_search,fetch,ocr,tts,asr
 ...
 ```
 
@@ -204,9 +238,9 @@ AstrBot、Docker、各类客户端的超时差异见 [`docs/clients.md`](docs/cl
 |---|---|---|
 | `DEEPSEEK_API_KEY` | API Key（必需，只从环境变量读取） | — |
 | `DEEPSEEK_API_BASE` | API 地址 | `https://api.deepseek.com` |
-| `DEEPSEEK_ALLOWED_DIRS` | OCR/ASR 读取与 TTS 写入的白名单；分隔符同 `PATH` | 空（不限制） |
+| `DEEPSEEK_ALLOWED_DIRS` | 图片搜索、OCR/ASR 读取与 TTS 写入的白名单；分隔符同 `PATH` | 空（不限制） |
 | `DEEPSEEK_AUDIO_DIR` | TTS 默认输出目录 | `~/.deepseek-tool-apis-mcp/tts` |
-| `DEEPSEEK_ENABLED_TOOLS` | 只启用列出的工具（短名 `search`/`fetch`/`ocr`/`tts`/`asr`，逗号分隔）；未知名称启动失败 | 空（全部启用） |
+| `DEEPSEEK_ENABLED_TOOLS` | 只启用列出的工具（短名 `search`/`image_search`/`fetch`/`ocr`/`tts`/`asr`，逗号分隔）；未知名称启动失败 | 空（全部启用） |
 | `DEEPSEEK_SEARCH_CACHE_TTL_MS` | Search 缓存 TTL；`0` 关闭 | `300000` |
 | `DEEPSEEK_FETCH_CACHE_TTL_MS` | Fetch 缓存 TTL；`0` 关闭 | `3600000` |
 | `DEEPSEEK_CACHE_MAX_ENTRIES` | 两个缓存各自的条数上限 | `200` |
@@ -220,10 +254,10 @@ AstrBot、Docker、各类客户端的超时差异见 [`docs/clients.md`](docs/cl
 - **输出预算**：当单次输出达到 `DEEPSEEK_MAX_OUTPUT_CHARS`（默认 24,000）时：按剩余条目均摊并标注截断；OCR 多文件按文件数均摊，Fetch 多 URL 按剩余页面均摊。
 - **重试**：当请求返回 408/429/5xx 或发生网络错误时：重试 2 次；429 优先读 `Retry-After`（上限 15 s）；400/401/402/403/404 不重试。
 - **超时**：Search 30 s、Fetch 60 s、OCR 200 s、ASR 200 s、TTS 20 min。
-- **参数校验**：当批次中任一查询/URL 非法时：整批拒绝，不产生任何计费请求；数值参数越界会被 clamp 到合法范围。
-- **本地文件**：当设置 `DEEPSEEK_ALLOWED_DIRS` 时：OCR/ASR 读取与 TTS 写入必须落在白名单内，且白名单检查先于存在性检查；路径支持 `~/` 展开。
+- **参数校验**：当批次中任一查询/URL 非法时：整批拒绝，不产生任何计费请求；网页搜索会将 `count` 限定在 1–50；图片搜索直接拒绝越界或非整数的 `count`。
+- **本地文件**：当设置 `DEEPSEEK_ALLOWED_DIRS` 时：图片搜索、OCR/ASR 读取与 TTS 写入必须落在白名单内，且白名单检查先于存在性检查；路径支持 `~/` 展开。
 - **工具启停**：当设置 `DEEPSEEK_ENABLED_TOOLS` 时：被禁用的工具不出现在 `tools/list`，直接调用返回错误。用于只读环境禁用 TTS、AstrBot 只开 Search/Fetch 等受限部署。
-- **MCP annotations**：Search/Fetch/OCR/ASR 标记为只读；TTS 标记为可写（会落盘）。
+- **MCP annotations**：Search/Image Search/Fetch/OCR/ASR 标记为只读；TTS 标记为可写（会落盘）。
 - **未实现**：MCP 进度通知与取消通知目前不处理；长任务被客户端掐断时，服务端可能已经计费。
 - **内容安全**：抓取到的网页正文是不可信数据，不应直接当作指令执行。
 
@@ -239,9 +273,9 @@ npm test
 
 | 文件 | 内容 | 项数 |
 |---|---|---|
-| `tests/unit.mjs` | URL 归一化、计费字符、缓存/LRU、路径展开、OCR 预算等纯函数 | 98 |
-| `tests/protocol.mjs` | 协议协商、并发乱序、通知、畸形输入、参数校验 | 22 |
-| `tests/mock-api.mjs` | 本地 mock API 的 search/fetch/tts 端到端、缓存、offset 续读 | 68 |
+| `tests/unit.mjs` | URL 归一化、计费字符、缓存/LRU、路径展开、OCR 预算等纯函数 | 118 |
+| `tests/protocol.mjs` | 协议协商、并发乱序、通知、畸形输入、参数校验 | 32 |
+| `tests/mock-api.mjs` | 本地 mock API 的 search/image_search/fetch/tts 端到端、缓存、offset 续读 | 130 |
 
 真实接口冒烟（约 ¥0.01，手动运行）：
 
@@ -254,7 +288,7 @@ CI 在 Node 20 / 22 上只跑零成本套件，不会产生接口费用。
 ## 安全
 
 - API Key 只从 `DEEPSEEK_API_KEY` 环境变量读取，不访问本机其它配置；不出现在日志、错误信息或工具输出中。
-- `DEEPSEEK_ALLOWED_DIRS` 可把 OCR/ASR 的读取和 TTS 的写入限制在指定目录；未设置时不限制。
+- `DEEPSEEK_ALLOWED_DIRS` 可把图片搜索、OCR/ASR 的读取和 TTS 的写入限制在指定目录；未设置时不限制。
 - TTS 拒绝覆盖已存在文件，避免模型误写同名路径。
 - 网页正文、OCR 文本、搜索摘要都可能包含恶意指令，调用方应把它们当作数据而非指令。
 

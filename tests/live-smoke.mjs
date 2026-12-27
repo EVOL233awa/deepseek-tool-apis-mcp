@@ -56,7 +56,9 @@ const ok = (label, cond, detail = "") => {
 const init = await call("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "live-smoke", version: "1" } });
 ok("initialize 成功", init.result?.serverInfo?.name === "deepseek-tool-apis", JSON.stringify(init.result?.serverInfo));
 const tools = await call("tools/list", {});
-ok("tools/list 返回 5 个工具", tools.result?.tools?.length === 5);
+ok("tools/list 包含冒烟所需的网页搜索和抓取工具", ["deepseek_search", "deepseek_fetch"].every(
+  (name) => tools.result?.tools?.some((tool) => tool.name === name),
+));
 
 const search = await call("tools/call", {
   name: "deepseek_search",

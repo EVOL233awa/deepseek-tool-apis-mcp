@@ -9,10 +9,10 @@ const tmp = join(dirname(fileURLToPath(import.meta.url)), "_server.unit.mjs");
 writeFileSync(
   tmp,
   source.replace(/\nvoid main\(\);\s*$/, "\n") +
-    "\nexport { normalizeUrl, countBilledChars, clampInt, clip, parsePageRange, validateFetchUrl, requireQueries, requireUrls, formatOcrResult, slicePages, retryDelayMs, isInsideDirs, yuan, PRICE, uniqueQueries, parseOriQuestion, parseLocalization, mergeSearchItem, assertNoApiError, createCache, expandHome, parseEnabledTools };\n",
+    "\nexport { normalizeUrl, countBilledChars, clampInt, clip, parsePageRange, validateFetchUrl, requireQueries, requireUrls, formatOcrResult, slicePages, retryDelayMs, isInsideDirs, yuan, PRICE, uniqueQueries, parseOriQuestion, parseLocalization, mergeSearchItem, assertNoApiError, createCache, expandHome, parseEnabledTools, parseImageRegion, prepareSearchImage };\n",
+  { flag: "wx" },
 );
-const m = await import(pathToFileURL(tmp).href);
-rmSync(tmp, { force: true });
+const m = await import(pathToFileURL(tmp).href).finally(() => rmSync(tmp, { force: true }));
 
 let pass = 0;
 const fails = [];
@@ -74,6 +74,30 @@ throws("拒绝 ftp", () => m.validateFetchUrl("ftp://example.com/a"), "只支持
 throws("拒绝带凭据", () => m.validateFetchUrl("https://u:p@example.com/a"), "用户名或密码");
 throws("拒绝非 URL", () => m.validateFetchUrl("example.com/a"), "不是合法 URL");
 throws("拒绝超长", () => m.validateFetchUrl(`https://x.com/${"a".repeat(8200)}`), "8192");
+
+console.log("\n【parseImageRegion】");
+eq("省略区域不传值", m.parseImageRegion(undefined), undefined);
+for (const region of [{}, { x_min: 0.25 }, { y_max: 0.75 }, { x_min: 0, y_min: 0, x_max: 1, y_max: 1 }]) {
+  const parsed = m.parseImageRegion(region);
+  ok(`合法区域保留指定坐标 ${JSON.stringify(region)}`, parsed !== null && typeof parsed === "object" &&
+    !Array.isArray(parsed) && Object.entries(region).every(([key, value]) => parsed[key] === value));
+}
+for (const [label, region] of [
+  ["null", null], ["数组", []], ["字符串", "0,0,1,1"], ["非数字坐标", { x_min: "0" }],
+  ["NaN", { y_max: NaN }], ["无穷大", { x_max: Infinity }], ["负坐标", { y_min: -0.01 }],
+  ["坐标超过 1", { x_max: 1.01 }], ["默认右边界下零宽", { x_min: 1 }], ["默认上边界下零高", { y_max: 0 }],
+  ["零宽", { x_min: 0.4, x_max: 0.4 }], ["纵向倒置", { y_min: 0.9, y_max: 0.2 }],
+]) throws(`拒绝${label}`, () => m.parseImageRegion(region), "");
+
+console.log("\n【图片 base64 解码大小边界】");
+// 两者的编码长度相同，不能只按字符串长度判定。直接调用以免向 stdio 写入几十 MiB。
+for (const extra of [0, 1]) {
+  const bytes = Buffer.alloc(32 * 1024 * 1024 + extra);
+  bytes.write("GIF89a");
+  const base64 = bytes.toString("base64");
+  const accepted = await m.prepareSearchImage({ base64 }).then(() => true, () => false);
+  ok(extra ? "解码超出 1 字节拒绝" : "恰好 32 MiB 接受", accepted === (extra === 0));
+}
 
 console.log("\n【查询与 URL 批处理】");
 throws("空 queries", () => m.requireQueries({ queries: [] }), "至少一个");
@@ -199,7 +223,8 @@ ok("显示按 52 页计费（而非显示的 1 页）", out1.includes("本次按
 ok("给出金额 ¥0.0780", out1.includes("¥0.0780"), out1.split("\n")[1]);
 
 console.log("\n【parseEnabledTools】");
-eq("未设置时全部启用", [...m.parseEnabledTools(undefined).names], ["search", "fetch", "ocr", "tts", "asr"]);
+eq("未设置时全部启用", [...m.parseEnabledTools(undefined).names], ["search", "image_search", "fetch", "ocr", "tts", "asr"]);
+eq("只启用 image_search", [...m.parseEnabledTools("image_search").names], ["image_search"]);
 eq("只启用 search", [...m.parseEnabledTools("search").names], ["search"]);
 eq("去空白与重复", [...m.parseEnabledTools(" search , search ,fetch ").names], ["search", "fetch"]);
 ok("未知名称报错并列出可选值",
