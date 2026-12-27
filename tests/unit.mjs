@@ -9,7 +9,7 @@ const tmp = join(dirname(fileURLToPath(import.meta.url)), "_server.unit.mjs");
 writeFileSync(
   tmp,
   source.replace(/\nvoid main\(\);\s*$/, "\n") +
-    "\nexport { normalizeUrl, countBilledChars, clampInt, clip, parsePageRange, validateFetchUrl, requireQueries, requireUrls, formatOcrResult, slicePages, retryDelayMs, isInsideDirs, yuan, PRICE, uniqueQueries, parseOriQuestion, parseLocalization, mergeSearchItem, assertNoApiError, createCache, expandHome, parseEnabledTools, parseImageRegion, prepareSearchImage };\n",
+    "\nexport { normalizeUrl, countBilledChars, clampInt, clip, parsePageRange, validateFetchUrl, requireQueries, requireUrls, formatOcrResult, slicePages, retryDelayMs, isInsideDirs, yuan, PRICE, uniqueQueries, parseOriQuestion, parseLocalization, mergeSearchItem, assertNoApiError, createCache, expandHome, parseEnabledTools, parseImageRegion, prepareSearchImage, decodeSourceBase64, sourceFileName, isPrivateIp };\n",
   { flag: "wx" },
 );
 const m = await import(pathToFileURL(tmp).href).finally(() => rmSync(tmp, { force: true }));
@@ -231,6 +231,49 @@ ok("未知名称报错并列出可选值",
   m.parseEnabledTools("serch").error?.includes("未知工具") && m.parseEnabledTools("serch").error?.includes("search"));
 ok("只有逗号视为空列表并报错", m.parseEnabledTools(",").error?.includes("未包含任何工具名"));
 eq("合法配置无错误", m.parseEnabledTools("tts").error, null);
+
+console.log("\n【sources 内联/远程文件】");
+for (const prefix of ["", "data:application/pdf;base64,"]) {
+  const kind = prefix ? "data URI" : "纯 Base64";
+  eq(`${kind} 解码`, m.decodeSourceBase64(prefix + "YWJj", 3).toString(), "abc");
+  eq(`${kind} 填充后恰好 2 字节`, m.decodeSourceBase64(prefix + "AP8=", 2).toString("hex"), "00ff");
+  // 同为 4 个编码字符，超限必须在分配解码缓冲区前发现。
+  const from = Buffer.from;
+  let decoded = false;
+  try {
+    Buffer.from = function (value, encoding, ...rest) {
+      if (encoding === "base64") decoded = true;
+      return from(value, encoding, ...rest);
+    };
+    throws(`${kind} 超出 1 字节`, () => m.decodeSourceBase64(prefix + "YWJj", 2), "");
+  } finally {
+    Buffer.from = from;
+  }
+  ok(`${kind} 超限不解码`, !decoded);
+}
+for (const invalid of ["@@@@", "abc", "A===", "AA=A", "", "data:application/pdf;base64,", "data:text/plain,YWJj"]) {
+  throws(`非法 Base64 拒绝：${invalid}`, () => m.decodeSourceBase64(invalid, 32), "");
+}
+eq("name 去掉路径只剩文件名", m.sourceFileName({ name: "../../evil/doc.pdf" }, ""), "doc.pdf");
+eq("Windows 路径只保留文件名", m.sourceFileName({ name: "dir\\sub\\doc.pdf" }, ""), "doc.pdf");
+eq("url 无 name 时取末段", m.sourceFileName({}, "https://x.com/a%20b.pdf?token=hidden"), "a b.pdf");
+throws("无 name 且 url 无文件名拒绝", () => m.sourceFileName({}, "https://x.com/"), "name 必需");
+ok("私网 IPv4 拒绝", m.isPrivateIp("192.168.1.1") === true);
+ok("环回 IPv4 拒绝", m.isPrivateIp("127.0.0.1") === true);
+ok("链路本地拒绝", m.isPrivateIp("169.254.169.254") === true);
+ok("CGNAT 拒绝", m.isPrivateIp("100.64.0.1") === true);
+ok("文档地址拒绝", m.isPrivateIp("203.0.113.9") === true);
+ok("公网 IPv4 放行", m.isPrivateIp("1.1.1.1") === false);
+ok("IPv6 环回拒绝", m.isPrivateIp("::1") === true);
+ok("IPv6 唯一本地拒绝", m.isPrivateIp("fd00::1") === true);
+ok("IPv6 链路本地拒绝", m.isPrivateIp("fe80::1") === true);
+ok("IPv4-mapped IPv6 私网拒绝", m.isPrivateIp("::ffff:192.168.1.1") === true);
+for (const ip of ["0.0.0.0", "198.19.0.1", "224.0.0.1", "::", "ff02::1", "2001:db8::1",
+  "0:0:0:0:0:0:0:1", "::ffff:7f00:1", "0:0:0:0:0:FFFF:C0A8:101"]) {
+  ok(`非公网地址拒绝 ${ip}`, m.isPrivateIp(ip) === true);
+}
+ok("公网 IPv6 放行", m.isPrivateIp("2606:4700:4700::1111") === false);
+ok("非法 IP 视为不安全", m.isPrivateIp("garbage") === true);
 
 console.log(`\n结果：${pass} 通过 / ${fails.length} 失败`);
 if (fails.length > 0) {

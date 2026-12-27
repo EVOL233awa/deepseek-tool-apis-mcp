@@ -73,7 +73,7 @@ startup_timeout_sec = 30
 tool_timeout_sec = 300
 ```
 
-Codex 默认工具超时 300 s、启动超时 30 s。OCR（200 s）刚好够；长文本 TTS 需要调大 `tool_timeout_sec`。
+Codex 默认工具超时 300 s、启动超时 30 s。OCR 单次识别请求超时 200 s，远程文件下载和重试还需额外时间；长文本 TTS 需要调大 `tool_timeout_sec`。
 
 ### AstrBot
 
@@ -114,6 +114,8 @@ docker run -i --rm \
 
 - stdio 服务必须带 `-i`，否则容器拿不到 MCP 输入。
 - 图片搜索、OCR/ASR 的文件路径是**容器内路径**；宿主目录要通过 `-v` 挂载进来，并把容器内路径传给工具。
+- 不共享目录时，OCR/ASR 可改用 `sources`，传 Base64 或 HTTP(S) 地址，见 [README 示例](../README.md#ocr-和-asr不共享文件系统时如何传文件)。文件会上传至配置的识别 API。Base64 会增加约三分之一的传输量，注意网关请求体上限。
+- URL 由 MCP 服务容器下载，不是客户端。请为下载预留时间（每个文件最多 30 秒），并限制容器的出站访问。`DEEPSEEK_ALLOWED_DIRS` 不限制网络；不受信任的客户端不应启用 `DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE=1`。
 - TTS 输出目录建议挂载到宿主，便于播放。
 
 ## 验证接入

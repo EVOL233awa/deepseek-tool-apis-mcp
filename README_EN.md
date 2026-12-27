@@ -67,7 +67,7 @@ DeepSeek's standalone tool APIs, exposed as MCP tools.
 
 ### Image search
 
-**Upgrading from v1.0.0:** Restart the MCP server after updating to v1.1.0. If `DEEPSEEK_ENABLED_TOOLS` is set, add `image_search` to the list. `search` alone still enables web search only.
+**Upgrading from v1.0.0:** Restart the MCP server after updating to v1.1.0 or later. If `DEEPSEEK_ENABLED_TOOLS` is set, add `image_search` to the list. `search` alone still enables web search only.
 
 `deepseek_image_search` accepts one `query` or one `image` with optional text. To search by text:
 
@@ -120,6 +120,25 @@ To search the central region of a local image:
 - `page_range` and `max_chars` **apply on the client only**: there is no server-side paging, so the whole document is recognized and billed per page.
 - Accepts `file` or `files` (up to 5); each file is billed separately and one failure does not discard successful results in the batch.
 - If a single page hits the output limit, the result suggests `rich_layout_recognition`, which suits engineering drawings and densely annotated pages.
+
+### OCR and ASR without a shared filesystem
+
+If the client and MCP server run on different machines, pass `sources` instead of mounting a folder. The MCP server decodes the Base64 data or downloads the URL, then uploads the file to the configured recognition API. It does not save a temporary file.
+
+```jsonc
+// OCR: replace the abbreviated Base64 with the complete file contents.
+{"sources": [{"name": "spec.pdf", "base64": "JVBERi0xLjQ..."}]}
+
+// ASR: replace the example URL with a direct link to audio.
+{"sources": [{"url": "https://example.com/clip.wav"}]}
+
+// OCR: combine a server-local file and a remote file.
+{"file": "/data/a.pdf", "sources": [{"name": "b.pdf", "url": "https://example.com/download/42"}]}
+```
+
+- Each source needs exactly one of `base64` or `url`. Base64 accepts a `data:...;base64,` prefix and requires a `name` with an extension. For HTTP(S) URLs, supply `name` if the URL path does not end in a supported filename.
+- OCR accepts up to **5 files total**, 100 MiB each, combining `sources` with either `file` or `files`. ASR accepts **one file** up to 8 MiB: use `file` or one `sources` item. Limits apply to decoded or downloaded bytes. Check your gateway's JSON size limit before sending Base64.
+- `DEEPSEEK_ALLOWED_DIRS` covers local paths only. URLs download sequentially. Each has a 30-second budget including up to three redirects and must return a complete file (HTTP 200). If preparation fails, no file in the batch is submitted for recognition.
 
 ### TTS / ASR
 
@@ -239,6 +258,7 @@ AstrBot, Docker and per-client timeout differences: see [`docs/clients.md`](docs
 | `DEEPSEEK_API_KEY` | API key (required; read from the environment only) | — |
 | `DEEPSEEK_API_BASE` | API base URL | `https://api.deepseek.com` |
 | `DEEPSEEK_ALLOWED_DIRS` | Allowlist for image search, OCR and ASR reads and TTS writes; same separator as `PATH` | empty (unrestricted) |
+| `DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE` | Set to `1` to allow `sources[].url` to target private/loopback addresses | empty (rejected, anti-SSRF) |
 | `DEEPSEEK_AUDIO_DIR` | Default TTS output directory | `~/.deepseek-tool-apis-mcp/tts` |
 | `DEEPSEEK_ENABLED_TOOLS` | Only expose listed tools (short names `search`/`image_search`/`fetch`/`ocr`/`tts`/`asr`, comma-separated); unknown names abort startup | empty (all enabled) |
 | `DEEPSEEK_SEARCH_CACHE_TTL_MS` | Search cache TTL; `0` disables | `300000` |
@@ -273,9 +293,9 @@ Three groups:
 
 | File | Coverage | Cases |
 |---|---|---|
-| `tests/unit.mjs` | URL normalization, billed characters, cache/LRU, path expansion, OCR budget and other pure functions | 118 |
-| `tests/protocol.mjs` | Protocol negotiation, concurrent out-of-order responses, notifications, malformed input, argument validation | 32 |
-| `tests/mock-api.mjs` | Local mock end-to-end for search/image_search/fetch/tts, caching, offset continuation | 130 |
+| `tests/unit.mjs` | URL normalization, billed characters, cache/LRU, path expansion, OCR budget, file source validation and other pure functions | 158 |
+| `tests/protocol.mjs` | Protocol negotiation, concurrent out-of-order responses, notifications, malformed input, argument validation | 48 |
+| `tests/mock-api.mjs` | Local mock end-to-end for search/image_search/fetch/ocr/asr/tts, caching, offset continuation | 166 |
 
 Live smoke test (about ¥0.01, run manually):
 
@@ -289,6 +309,7 @@ CI runs only the zero-cost suite on Node 20 and 22, so it incurs no API charges.
 
 - The API key is read only from `DEEPSEEK_API_KEY`; it never appears in logs, error messages or tool output.
 - `DEEPSEEK_ALLOWED_DIRS` restricts image search, OCR and ASR reads and TTS writes to the given directories; unset means unrestricted.
+- `sources[].url` rejects private/loopback/link-local/cloud-metadata addresses by default and revalidates every redirect hop; `DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE=1` opts out, use only on a trusted network.
 - TTS refuses to overwrite existing files, preventing accidental writes to a path already in use.
 - Page content, OCR text and search summaries may contain malicious instructions; treat them as data, not instructions.
 

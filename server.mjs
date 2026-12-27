@@ -6,6 +6,9 @@
 import { openAsBlob } from "node:fs";
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { get as httpGet } from "node:http";
+import { get as httpsGet } from "node:https";
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import { isIP } from "node:net";
@@ -58,6 +61,10 @@ const TTS_TIMEOUT_MS = 1_200_000;
 const TTS_MAX_CHARS = 10_000;
 const ASR_TIMEOUT_MS = 200_000;
 const ASR_MAX_BYTES = 8 * 1024 * 1024;
+// sources[].url 由 server 端下载：默认拒绝私有/环回地址（SSRF），显式开内网才放行。
+const SOURCE_URL_TIMEOUT_MS = 30_000;
+const SOURCE_URL_MAX_REDIRECTS = 3;
+const ALLOW_PRIVATE_SOURCE_URL = process.env.DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE === "1";
 // 音频落盘目录：MCP 内容块只有 text/image，发不出音频，只能给路径。
 const AUDIO_OUTPUT_DIR = process.env.DEEPSEEK_AUDIO_DIR ?? join(homedir(), ".deepseek-tool-apis-mcp", "tts");
 const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
@@ -454,24 +461,6 @@ const OCR_MIME_BY_EXT = {
   ".tiff": "image/tiff",
 };
 
-async function prepareOcrFile(filePath) {
-  if (typeof filePath !== "string" || !filePath.trim()) throw new Error("file 必须是本地文件路径");
-  const resolved = expandHome(filePath.trim());
-  if (!isAbsolute(resolved)) throw new Error(`file 必须是绝对路径：${resolved}`);
-  // 白名单必须先于 stat：否则错误信息会泄露允许目录以外的文件是否存在。
-  assertInsideAllowedDirs(resolve(resolved), resolved);
-  const info = await stat(resolved).catch(() => null);
-  if (!info || !info.isFile()) throw new Error(`文件不存在或不是普通文件：${resolved}`);
-  if (info.size === 0) throw new Error(`文件为空：${resolved}`);
-  if (info.size > OCR_MAX_BYTES) {
-    throw new Error(`文件 ${(info.size / 1024 / 1024).toFixed(1)} MiB 超过 OCR 上限 100 MiB`);
-  }
-  const ext = extname(resolved).toLowerCase();
-  const mime = OCR_MIME_BY_EXT[ext];
-  if (!mime) throw new Error(`不支持的扩展名 ${ext || "(无)"}；支持 PDF/DOC/DOCX/PPT/PPTX/PNG/JPEG/WEBP/GIF/BMP/TIFF`);
-  return { resolved, name: basename(resolved), mime, size: info.size };
-}
-
 // page_range 是客户端过滤：官方接口没有服务端分页，整篇都会识别并按页计费。
 function parsePageRange(value) {
   if (value === undefined || value === null) return null;
@@ -570,7 +559,7 @@ async function ocrOne(file, { purpose, perPageChars, range, budget }) {
     const form = new FormData();
     // 官方要求 purpose 出现在 file 之前，且不接受其他字段（否则 400）。
     form.append("purpose", purpose);
-    form.append("file", await openAsBlob(file.resolved, { type: file.mime }), file.name);
+    form.append("file", file.blob, file.name);
     return { method: "POST", headers: apiHeaders(), body: form };
   };
 
@@ -598,22 +587,13 @@ async function ocrOne(file, { purpose, perPageChars, range, budget }) {
 
 async function runOcr(args) {
   assertApiKey();
-  const requested = Array.isArray(args?.files) && args.files.length > 0 ? args.files : [args?.file];
-  const cleaned = requested.filter((f) => typeof f === "string" && f.trim());
-  if (cleaned.length === 0) throw new Error("file 或 files 必须提供至少一个本地文件绝对路径");
-  if (cleaned.length !== requested.length) {
-    throw new Error(`files 中有 ${requested.length - cleaned.length} 项不是非空字符串`);
-  }
-  if (cleaned.length > OCR_MAX_FILES) {
-    throw new Error(`一次最多识别 ${OCR_MAX_FILES} 个文件（每个都单独计费），收到 ${cleaned.length} 个`);
-  }
   const purpose = args?.purpose === "rich_layout_recognition" ? "rich_layout_recognition" : "text_recognition";
   const perPageChars = clampInt(args?.max_chars, 200, 40_000, 4_000);
   const range = parsePageRange(args?.page_range);
 
-  // 先校验全部文件再上传：任一文件不合法时一个计费请求都不发。
-  const files = [];
-  for (const filePath of cleaned) files.push(await prepareOcrFile(filePath));
+  const files = await collectFiles(args, {
+    kind: "ocr", max: OCR_MAX_FILES, maxBytes: OCR_MAX_BYTES, mimeByExt: OCR_MIME_BY_EXT,
+  });
 
   // 官方允许每账号 15 个并发识别，串行处理 5 个文件会让总耗时逼近 5×180 s。
   // 每个文件分到的输出预算按并发文件数均摊，避免 5×24k 字符一次性灌入上下文。
@@ -659,22 +639,220 @@ const ASR_MIME_BY_EXT = {
   ".opus": "audio/opus",
 };
 
-async function prepareAsrFile(filePath) {
-  if (typeof filePath !== "string" || !filePath.trim()) throw new Error("file 必须是本地音频文件路径");
-  const resolvedPath = expandHome(filePath.trim());
-  if (!isAbsolute(resolvedPath)) throw new Error(`file 必须是绝对路径：${resolvedPath}`);
-  // 白名单必须先于 stat，避免通过错误信息探测允许目录外的文件是否存在。
-  assertInsideAllowedDirs(resolve(resolvedPath), resolvedPath);
-  const info = await stat(resolvedPath).catch(() => null);
-  if (!info || !info.isFile()) throw new Error(`文件不存在或不是普通文件：${resolvedPath}`);
-  if (info.size === 0) throw new Error(`文件为空：${resolvedPath}`);
-  if (info.size > ASR_MAX_BYTES) {
-    throw new Error(`文件 ${(info.size / 1024 / 1024).toFixed(1)} MiB 超过 ASR 上限 8 MiB（音频最长 120 秒）`);
+// ---- 内联/远程文件来源 ----
+// MCP 的 tools/call 只传 JSON 参数，没有标准文件附件；sources 让调用方直接给 base64 或 URL，
+// 由 server 解码/下载后以 Blob 上传，调用方不必先把文件放进 server 所在容器。
+function decodeSourceBase64(value, maxBytes = OCR_MAX_BYTES) {
+  if (typeof value !== "string") throw new Error("sources[].base64 必须是字符串");
+  const encoded = value.replace(/\s+/g, "").replace(/^data:[^;,]*;base64,/i, "");
+  if (encoded.length > Math.ceil(maxBytes / 3) * 4) throw new Error("sources[].base64 解码后超过上限");
+  if (!encoded || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+    throw new Error("sources[].base64 不是合法 Base64");
   }
-  const ext = extname(resolvedPath).toLowerCase();
-  const mime = ASR_MIME_BY_EXT[ext];
-  if (!mime) throw new Error(`不支持的扩展名 ${ext || "(无)"}；ASR 只接受 16 位 PCM WAV 或 Ogg Opus`);
-  return { resolvedPath, name: basename(resolvedPath), mime, size: info.size };
+  const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
+  if (encoded.length / 4 * 3 - padding > maxBytes) throw new Error("sources[].base64 解码后超过上限");
+  return Buffer.from(encoded, "base64");
+}
+
+function sourceFileName(source, fallbackUrl) {
+  let name = "";
+  if (Object.hasOwn(source, "name")) {
+    if (typeof source.name !== "string") throw new Error("sources[].name 必须是字符串");
+    name = source.name;
+  } else if (fallbackUrl) {
+    try { name = decodeURIComponent(new URL(fallbackUrl).pathname.split("/").pop()); }
+    catch { throw new Error("sources[].name 无法从 URL 推断"); }
+  }
+  if (!name.trim()) throw new Error("sources[].name 必需（需带扩展名，用于判断文件类型）");
+  if (/[\x00-\x1f\x7f?#]/.test(name)) throw new Error("sources[].name 不是合法文件名");
+  name = name.trim().replace(/\\/g, "/").split("/").pop();
+  if (!name || name === "." || name === "..") throw new Error("sources[].name 不是合法文件名");
+  return name;
+}
+
+function isPrivateIp(address) {
+  if (typeof address !== "string" || address.includes("%")) return true;
+  const family = isIP(address);
+  if (family === 4) {
+    const [a, b, c] = address.split(".").map(Number);
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && (b === 168 || (b === 88 && c === 99))) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    return false;
+  }
+  if (family !== 6) return true;
+  // 仅允许全球单播 2000::/3，排除特殊用途、文档、6to4；所有 IPv4 映射写法均不在此范围。
+  const [first, second] = address.split(":", 2).map((part) => parseInt(part || "0", 16));
+  return first < 0x2000 || first > 0x3fff
+    || (first === 0x2001 && (second < 0x200 || second === 0xdb8))
+    || first === 0x2002 || (first === 0x3fff && second < 0x1000);
+}
+
+class SourceUrlError extends Error {}
+
+function checkSourceAddress(address) {
+  if (!ALLOW_PRIVATE_SOURCE_URL && isPrivateIp(address)) {
+    throw new SourceUrlError("source.url 指向私有/环回或非公网地址已拒绝；可信内网可设置 DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE=1");
+  }
+}
+
+function parseSourceUrl(raw, base) {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > MAX_URL_CHARS || /[\x00-\x1f\x7f]/.test(raw)) {
+    throw new SourceUrlError(`source.url 必须是非空 URL，最多 ${MAX_URL_CHARS} 字符`);
+  }
+  let url;
+  try { url = new URL(raw, base); }
+  catch { throw new SourceUrlError("source.url 不是合法 URL"); }
+  if (!url.hostname || !["http:", "https:"].includes(url.protocol) || url.href.length > MAX_URL_CHARS) {
+    throw new SourceUrlError("source.url 只支持合法 HTTP/HTTPS 地址且不能超长");
+  }
+  if (url.username || url.password) throw new SourceUrlError("source.url 不能携带用户名或密码");
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (isIP(host)) checkSourceAddress(host);
+  return url;
+}
+
+// 在建连的 lookup 中审查全部解析结果，避免检查后再次解析。
+// 保留 URL 原主机名供 Host、TLS SNI 和证书校验；字面 IP 跳过 lookup，已在上面检查。
+function sourceLookup(host, options, callback) {
+  lookup(host, { all: true }).then((addresses) => {
+    if (!addresses.length) throw new SourceUrlError("source.url 无法解析 host");
+    for (const { address } of addresses) checkSourceAddress(address);
+    return addresses;
+  }).then((addresses) => {
+    if (options.all) callback(null, addresses);
+    else callback(null, addresses[0].address, addresses[0].family);
+  }, (error) => callback(error instanceof SourceUrlError ? error : new SourceUrlError("source.url 无法解析 host")));
+}
+
+function getSourceResponse(url, signal) {
+  const get = url.protocol === "https:" ? httpsGet : httpGet;
+  return new Promise((resolve, reject) => {
+    const request = get(url, {
+      agent: false, lookup: sourceLookup, signal, rejectUnauthorized: true,
+      headers: { "user-agent": USER_AGENT, "accept-encoding": "identity" },
+    }, resolve);
+    request.on("error", reject);
+  });
+}
+
+async function downloadSourceBytes(raw, maxBytes) {
+  let url = parseSourceUrl(raw);
+  // 整条请求链共用一个截止时间，包括等待 DNS、每次建连和读取正文。
+  const signal = AbortSignal.timeout(SOURCE_URL_TIMEOUT_MS);
+  try {
+    for (let hop = 0; ; hop += 1) {
+      const response = await getSourceResponse(url, signal);
+      try {
+        const status = response.statusCode;
+        if ([301, 302, 303, 307, 308].includes(status)) {
+          if (hop >= SOURCE_URL_MAX_REDIRECTS) throw new SourceUrlError("source.url 重定向次数超过上限");
+          if (!response.headers.location) throw new SourceUrlError("source.url 重定向缺少 Location");
+          url = parseSourceUrl(response.headers.location, url);
+          continue;
+        }
+        // 未请求分段下载，只接受完整文件，避免将部分内容提交计费识别。
+        if (status !== 200) throw new SourceUrlError(`source.url 下载失败：HTTP ${status}`);
+        const limitError = new SourceUrlError(`source.url 下载内容超过上限 ${maxBytes / 1024 / 1024} MiB`);
+        if (Number(response.headers["content-length"]) > maxBytes) throw limitError;
+        const chunks = [];
+        let total = 0;
+        for await (const chunk of response) {
+          total += chunk.length;
+          if (total > maxBytes) throw limitError;
+          chunks.push(chunk);
+        }
+        if (!total) throw new SourceUrlError("source.url 下载到空文件");
+        return { bytes: Buffer.concat(chunks, total) };
+      } finally {
+        response.destroy();
+      }
+    }
+  } catch (error) {
+    if (signal.aborted) throw new SourceUrlError("source.url 下载超时");
+    // 原始异常可能含签名、重定向位置、主机或响应片段。
+    if (error instanceof SourceUrlError) throw error;
+    throw new SourceUrlError("source.url 下载失败，请检查网络与证书");
+  }
+}
+
+function sourceMime(name, mimeByExt) {
+  const mime = mimeByExt[extname(name).toLowerCase()];
+  if (!mime) throw new Error("不支持的扩展名；请把文件命名为支持的扩展名");
+  return mime;
+}
+
+function validateInlineSource(source, { maxBytes, mimeByExt }) {
+  if (!source || typeof source !== "object" || Array.isArray(source)) throw new Error("sources[] 的每一项必须是对象");
+  if (Object.keys(source).some((key) => !["name", "url", "base64"].includes(key))) throw new Error("sources[] 含未知字段");
+  const hasUrl = Object.hasOwn(source, "url");
+  if (hasUrl === Object.hasOwn(source, "base64")) throw new Error("sources[] 必须且只能提供 base64 或 url 之一");
+  const url = hasUrl ? parseSourceUrl(source.url) : null;
+  const name = sourceFileName(source, url);
+  const mime = sourceMime(name, mimeByExt);
+  const blob = hasUrl ? null : new Blob([decodeSourceBase64(source.base64, maxBytes)], { type: mime });
+  return { name, mime, url, blob };
+}
+
+async function prepareLocalFile({ path, name, mime }, maxBytes) {
+  const actual = await realpath(path).catch(() => null);
+  if (!actual) throw new Error(`文件不存在或不是普通文件：${path}`);
+  assertInsideAllowedDirs(actual, "file");
+  const info = await stat(actual);
+  if (!info.isFile()) throw new Error(`文件不存在或不是普通文件：${path}`);
+  if (!info.size) throw new Error(`文件为空：${path}`);
+  if (info.size > maxBytes) throw new Error(`文件超过上限 ${maxBytes / 1024 / 1024} MiB`);
+  const blob = await openAsBlob(actual, { type: mime });
+  if (blob.size !== info.size) throw new Error("文件大小在准备期间发生变化");
+  return { name, mime, size: blob.size, blob };
+}
+
+async function collectFiles(args, options) {
+  const { kind, max, maxBytes, mimeByExt } = options;
+  const hasFile = Object.hasOwn(args, "file");
+  const hasFiles = Object.hasOwn(args, "files");
+  const hasSources = Object.hasOwn(args, "sources");
+  if (hasFile && hasFiles) throw new Error("file 与 files 二选一，不能同时提供");
+  if (hasFiles && kind !== "ocr") throw new Error("ASR 不支持 files");
+  if (hasFiles && (!Array.isArray(args.files) || !args.files.length)) throw new Error("files 必须是非空数组");
+  if (hasSources && (!Array.isArray(args.sources) || !args.sources.length)) throw new Error("sources 必须是非空数组");
+  const local = hasFiles ? args.files : hasFile ? [args.file] : [];
+  const sources = hasSources ? args.sources : [];
+  const count = local.length + sources.length;
+  if (!count) throw new Error(`${kind === "ocr" ? "file/files/sources" : "file/sources"} 必须提供至少一个文件`);
+  if (count > max) throw new Error(`一次最多 ${max} 个文件（每个都单独计费），收到 ${count} 个`);
+
+  // 全批静态校验通过前不访问文件系统或网络；全部 Blob 准备好后调用方才开始计费上传。
+  const paths = local.map((item) => {
+    if (typeof item !== "string" || !item.trim() || item.includes("\0")) throw new Error("file/files 必须是非空字符串路径");
+    const input = expandHome(item.trim());
+    if (!isAbsolute(input)) throw new Error("file 必须是绝对路径");
+    const path = resolve(input);
+    assertInsideAllowedDirs(path, "file");
+    const name = basename(path);
+    return { path, name, mime: sourceMime(name, mimeByExt) };
+  });
+  const inline = sources.map((source, index) => {
+    try { return validateInlineSource(source, options); }
+    catch (error) { throw new Error(`sources[${index}]：${error.message}`); }
+  });
+  const files = [];
+  for (const path of paths) files.push(await prepareLocalFile(path, maxBytes));
+  for (const [index, source] of inline.entries()) {
+    const { name, mime, url } = source;
+    try {
+      const blob = source.blob ?? new Blob([(await downloadSourceBytes(url.href, maxBytes)).bytes], { type: mime });
+      files.push({ name, mime, size: blob.size, blob });
+    } catch (error) {
+      throw new Error(`sources[${index}]：${error.message}`);
+    }
+  }
+  return files;
 }
 
 // TTS 成功时返回二进制流，不能走 requestWithRetry（它按文本读响应体）。
@@ -775,13 +953,15 @@ async function runTts(args) {
 
 async function runAsr(args) {
   assertApiKey();
-  const file = await prepareAsrFile(args?.file);
+  const file = (await collectFiles(args, {
+    kind: "asr", max: 1, maxBytes: ASR_MAX_BYTES, mimeByExt: ASR_MIME_BY_EXT,
+  }))[0];
 
   const raw = await requestWithRetry(
     "/v1/tools/asr",
     async () => {
       const form = new FormData();
-      form.append("file", await openAsBlob(file.resolvedPath, { type: file.mime }), file.name);
+      form.append("file", file.blob, file.name);
       return { method: "POST", headers: apiHeaders(), body: form };
     },
     { timeoutMs: ASR_TIMEOUT_MS },
@@ -1171,6 +1351,21 @@ async function runFetch(args) {
   return { text: parts.join("\n"), failed: succeeded === 0 };
 }
 
+// sources 项：base64 与 url 二选一；name 带扩展名，base64 必填、url 可省略。
+const SOURCE_ITEM_SCHEMA = {
+  type: "object",
+  properties: {
+    name: { type: "string", minLength: 1, description: "文件名（带扩展名）。base64 时必填；url 时可省略，从 URL 末段推断。" },
+    base64: { type: "string", minLength: 1, description: "文件内容的 Base64（可带 data:...;base64, 前缀）；与 url 二选一。" },
+    url: { type: "string", minLength: 1, maxLength: MAX_URL_CHARS, description: "可下载的 http(s) 文件 URL；与 base64 二选一。默认仅限公网，可信内网请设 DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE=1。" },
+  },
+  oneOf: [
+    { required: ["base64", "name"], not: { required: ["url"] } },
+    { required: ["url"], not: { required: ["base64"] } },
+  ],
+  additionalProperties: false,
+};
+
 const TOOLS = [
   {
     name: "deepseek_search",
@@ -1273,13 +1468,19 @@ const TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     title: "DeepSeek 语音识别",
     description:
-      "把本地音频文件转写为文字（16 位 PCM WAV 或 Ogg Opus，≤8 MiB、≤120 秒）。不调用对话模型，按音频时长计费（0.78 元/小时，限时 5 折 0.39 元）。语种自动识别，支持 21 种语言。",
+      "把音频转写为文字（16 位 PCM WAV 或 Ogg Opus，≤8 MiB、≤120 秒）。可用本地绝对路径 file，或用 sources 直接传 base64 / URL，无需先把文件放进 server 所在容器。不调用对话模型，按音频时长计费（0.78 元/小时，限时 5 折 0.39 元）。语种自动识别，支持 21 种语言。",
     inputSchema: {
       type: "object",
       properties: {
-        file: { type: "string", description: "音频文件的绝对路径（.wav / .ogg / .opus）。" },
+        file: { type: "string", minLength: 1, description: "本地音频文件的绝对路径（.wav / .ogg / .opus）。" },
+        sources: {
+          type: "array",
+          items: SOURCE_ITEM_SCHEMA,
+          minItems: 1,
+          maxItems: 1,
+          description: "内联或远程音频，与 file 二选一，总数限 1 项。每项给 base64 或 url 之一。",
+        },
       },
-      required: ["file"],
       additionalProperties: false,
     },
   },
@@ -1288,17 +1489,24 @@ const TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     title: "DeepSeek OCR",
     description:
-      "用 DeepSeek 官方 OCR 接口识别本地 PDF/Word/PowerPoint/图片中的文字，按页返回。不调用对话模型，按成功页数计费（1.5 元/1000 页）。text_recognition 丢弃文档中的图、只要文字；rich_layout_recognition 会裁出图表并保留坐标标记（如 <｜ref｜>标题<｜/ref｜><｜box｜>[[52,40,948,96]]<｜/box｜>，坐标按页宽高归一化到 0–1000）。page_range 与 max_chars 都只在客户端生效，整篇仍会识别并按页计费。",
+      "用 DeepSeek 官方 OCR 接口识别 PDF/Word/PowerPoint/图片中的文字，按页返回。可用本地路径 file/files，或用 sources 直接传 base64 / URL，无需先把文件放进 server 所在容器。不调用对话模型，按成功页数计费（1.5 元/1000 页）。text_recognition 丢弃文档中的图、只要文字；rich_layout_recognition 会裁出图表并保留坐标标记（如 <｜ref｜>标题<｜/ref｜><｜box｜>[[52,40,948,96]]<｜/box｜>，坐标按页宽高归一化到 0–1000）。page_range 与 max_chars 都只在客户端生效，整篇仍会识别并按页计费。",
     inputSchema: {
       type: "object",
       properties: {
-        file: { type: "string", description: "要识别的本地文件绝对路径。" },
+        file: { type: "string", minLength: 1, description: "要识别的本地文件绝对路径。" },
         files: {
           type: "array",
           items: { type: "string", minLength: 1 },
           minItems: 1,
           maxItems: 5,
           description: "同 file，可一次传多个（最多 5 个）。每个文件单独计费。file 与 files 二选一。",
+        },
+        sources: {
+          type: "array",
+          items: SOURCE_ITEM_SCHEMA,
+          minItems: 1,
+          maxItems: 5,
+          description: "内联或远程文件，可与 file/files 混用，合计最多 5 个。每项给 base64 或 url 之一；每个文件单独计费。",
         },
         purpose: {
           type: "string",
@@ -1336,7 +1544,7 @@ const TOOL_SUMMARIES = {
   search: "deepseek_search 多查询并行去重",
   image_search: "deepseek_image_search 以文搜图或以图搜图",
   fetch: "deepseek_fetch 读网页正文",
-  ocr: "deepseek_ocr 识别本地文档",
+  ocr: "deepseek_ocr 识别文档或图片",
   tts: "deepseek_tts 合成语音",
   asr: "deepseek_asr 转写音频",
 };
@@ -1449,7 +1657,8 @@ const HELP_TEXT = `DeepSeek Tool APIs MCP — 把 DeepSeek 官方独立 Tool API
 环境变量:
   DEEPSEEK_API_KEY                 必需；只从环境变量读取
   DEEPSEEK_API_BASE                默认 https://api.deepseek.com
-  DEEPSEEK_ALLOWED_DIRS            图片搜索/OCR/ASR 读取与 TTS 写入的本地目录白名单
+  DEEPSEEK_ALLOWED_DIRS            图片搜索/OCR/ASR 读取与 TTS 写入的本地目录白名单（不约束 sources）
+  DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE  设为 1 时允许 sources[].url 访问可信内网（默认仅公网）
   DEEPSEEK_AUDIO_DIR               TTS 默认输出目录
   DEEPSEEK_ENABLED_TOOLS           启用的工具，逗号分隔（${TOOL_NAMES.join(",")}）；默认全部
   DEEPSEEK_SEARCH_CACHE_TTL_MS     网页和图片搜索共享缓存 TTL，默认 300000；0 关闭
@@ -1468,6 +1677,7 @@ function checkReport() {
     `output_budget: ${MAX_OUTPUT_CHARS} chars`,
     `enabled_tools: ${[...ENABLED_TOOLS.names].join(",")}`,
     `allowed_dirs: ${ALLOWED_DIRS.length > 0 ? ALLOWED_DIRS.join(delimiter) : "(未限制)"}`,
+    `source_url_allow_private: ${ALLOW_PRIVATE_SOURCE_URL ? "是" : "否"}`,
     `audio_dir: ${AUDIO_OUTPUT_DIR}`,
   ].join("\n");
 }

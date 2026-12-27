@@ -2,6 +2,17 @@
 
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/2.0.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- `deepseek_ocr` 和 `deepseek_asr` 新增 `sources`，可直接传 Base64 或 HTTP(S) 文件地址，远程客户端无需与 MCP 服务共享目录。感谢 [summerscar](https://github.com/summerscar) 提交 [PR #1](https://github.com/EVOL233awa/deepseek-tool-apis-mcp/pull/1)。
+- OCR 可混用本地文件和 `sources`，合计最多 5 个文件，每个上限 100 MiB。ASR 可选本地文件或单项 `sources`，上限 8 MiB。原有本地路径调用方式和计费规则不变。
+
+### Security
+
+- MCP 服务会下载 URL 对应的文件并上传给识别 API。默认仅允许公网地址，每次重定向都重新检查；单文件下载总时限 30 秒，最多 3 次重定向。仅在可信环境中按需设置 `DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE=1` 放开内网访问。
+
 ## [1.1.0] - 2026-12-27
 
 ### Added

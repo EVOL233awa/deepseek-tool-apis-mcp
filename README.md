@@ -67,7 +67,7 @@
 
 ### 图片搜索
 
-**从 v1.0.0 升级：** 更新到 v1.1.0 后重启 MCP 服务。若已设置 `DEEPSEEK_ENABLED_TOOLS`，请在原列表中加入 `image_search`；单独启用 `search` 仍只提供网页搜索。
+**从 v1.0.0 升级：** 更新到 v1.1.0 或更高版本后重启 MCP 服务。若已设置 `DEEPSEEK_ENABLED_TOOLS`，请在原列表中加入 `image_search`；单独启用 `search` 仍只提供网页搜索。
 
 `deepseek_image_search` 每次接受一条 `query`，或一张 `image` 和可选的辅助文字。以文搜图：
 
@@ -120,6 +120,25 @@
 - `page_range` 与 `max_chars` **只在客户端生效**：官方无服务端分页，整篇照常识别并按页计费。
 - 支持 `file` 或 `files`（最多 5 个）；每个文件单独计费，单个失败不影响同批已成功的结果。
 - 单页输出达上限时提示改用 `rich_layout_recognition`，适合工程图、图纸等密集标注页。
+
+### OCR 和 ASR：不共享文件系统时如何传文件
+
+客户端和 MCP 服务不在同一台机器上时，可用 `sources` 直接传文件内容或下载地址，无需挂载目录。MCP 服务会在内存中解码 Base64 或下载文件，再将文件上传到配置的识别 API，不写临时文件。
+
+```jsonc
+// OCR：把示例中的缩写替换为完整文件的 Base64。
+{"sources": [{"name": "spec.pdf", "base64": "JVBERi0xLjQ..."}]}
+
+// ASR：将示例 URL 替换为可直接下载的音频地址。
+{"sources": [{"url": "https://example.com/clip.wav"}]}
+
+// OCR：同时识别服务端本地文件和远程文件。
+{"file": "/data/a.pdf", "sources": [{"name": "b.pdf", "url": "https://example.com/download/42"}]}
+```
+
+- 每项只能提供 `base64` 或 `url` 之一。Base64 可带 `data:...;base64,` 前缀，必须提供含扩展名的 `name`。HTTP(S) 地址末段没有可识别的文件名时，也要指定 `name`。
+- OCR 的 `sources` 可搭配 `file` 或 `files`，**合计最多 5 个文件**，每个不超过 100 MiB。ASR **只接受 1 个文件**，`file` 和单项 `sources` 二选一，上限 8 MiB。大小按解码或下载后的字节数计算；使用 Base64 前还需确认网关的 JSON 大小限制。
+- `DEEPSEEK_ALLOWED_DIRS` 仅限制本地路径。按顺序下载各个 URL，每个限时 30 秒、最多 3 次重定向，最终须返回完整文件（HTTP 200）。任一文件准备失败，整批都不会提交给识别 API。
 
 ### TTS / ASR
 
@@ -239,6 +258,7 @@ AstrBot、Docker、各类客户端的超时差异见 [`docs/clients.md`](docs/cl
 | `DEEPSEEK_API_KEY` | API Key（必需，只从环境变量读取） | — |
 | `DEEPSEEK_API_BASE` | API 地址 | `https://api.deepseek.com` |
 | `DEEPSEEK_ALLOWED_DIRS` | 图片搜索、OCR/ASR 读取与 TTS 写入的白名单；分隔符同 `PATH` | 空（不限制） |
+| `DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE` | 设为 `1` 时允许 `sources[].url` 指向私有/环回地址 | 空（拒绝，防 SSRF） |
 | `DEEPSEEK_AUDIO_DIR` | TTS 默认输出目录 | `~/.deepseek-tool-apis-mcp/tts` |
 | `DEEPSEEK_ENABLED_TOOLS` | 只启用列出的工具（短名 `search`/`image_search`/`fetch`/`ocr`/`tts`/`asr`，逗号分隔）；未知名称启动失败 | 空（全部启用） |
 | `DEEPSEEK_SEARCH_CACHE_TTL_MS` | Search 缓存 TTL；`0` 关闭 | `300000` |
@@ -273,9 +293,9 @@ npm test
 
 | 文件 | 内容 | 项数 |
 |---|---|---|
-| `tests/unit.mjs` | URL 归一化、计费字符、缓存/LRU、路径展开、OCR 预算等纯函数 | 118 |
-| `tests/protocol.mjs` | 协议协商、并发乱序、通知、畸形输入、参数校验 | 32 |
-| `tests/mock-api.mjs` | 本地 mock API 的 search/image_search/fetch/tts 端到端、缓存、offset 续读 | 130 |
+| `tests/unit.mjs` | URL 归一化、计费字符、缓存/LRU、路径展开、OCR 预算、文件来源校验等纯函数 | 158 |
+| `tests/protocol.mjs` | 协议协商、并发乱序、通知、畸形输入、参数校验 | 48 |
+| `tests/mock-api.mjs` | 本地 mock API 的 search/image_search/fetch/ocr/asr/tts 端到端、缓存、offset 续读 | 166 |
 
 真实接口冒烟（约 ¥0.01，手动运行）：
 
@@ -289,6 +309,7 @@ CI 在 Node 20 / 22 上只跑零成本套件，不会产生接口费用。
 
 - API Key 只从 `DEEPSEEK_API_KEY` 环境变量读取，不访问本机其它配置；不出现在日志、错误信息或工具输出中。
 - `DEEPSEEK_ALLOWED_DIRS` 可把图片搜索、OCR/ASR 的读取和 TTS 的写入限制在指定目录；未设置时不限制。
+- `sources[].url` 默认拒绝私有/环回/链路本地/云 metadata 地址，并对每跳重定向重新校验；`DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE=1` 是显式放宽，仅在可信网络内使用。
 - TTS 拒绝覆盖已存在文件，避免模型误写同名路径。
 - 网页正文、OCR 文本、搜索摘要都可能包含恶意指令，调用方应把它们当作数据而非指令。
 

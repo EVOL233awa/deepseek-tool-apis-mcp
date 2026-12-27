@@ -101,6 +101,25 @@ ok("区域坐标声明为 [0,1] 数值", ["x_min", "y_min", "x_max", "y_max"].ev
 const missingImageArgs = await call("tools/call", { name: "deepseek_image_search" });
 ok("缺少图片与查询返回工具错误", missingImageArgs.result?.isError === true);
 
+console.log("\n【OCR / ASR 文件来源协议】");
+for (const [name, max] of [["deepseek_ocr", 5], ["deepseek_asr", 1]]) {
+  const input = tools.find((tool) => tool.name === name)?.inputSchema;
+  const { file, files, sources } = input?.properties ?? {};
+  ok(`${name} 保留本地路径且不强制要求 file`, file?.type === "string" && !input?.required?.includes("file") &&
+    (max === 1 ? !files : files?.type === "array" && files.maxItems === max));
+  ok(`${name} sources 声明 1–${max} 项`, sources?.type === "array" && sources.minItems === 1 && sources.maxItems === max);
+  const item = sources?.items;
+  ok(`${name} 来源只接受已声明字段`, item?.type === "object" && item.additionalProperties === false &&
+    ["name", "url", "base64"].every((key) => item.properties?.[key]?.type === "string"));
+  ok(`${name} Base64 需要 name，URL 可独立提供且两者互斥`, ["base64", "url"].every((key) =>
+    item?.oneOf?.some(({ required, not }) => required?.includes(key) && required.includes("name") === (key === "base64") &&
+      not?.required?.includes(key === "base64" ? "url" : "base64"))));
+  for (const args of [{}, { sources: [] }, { sources: [null] }, { sources: [{}] }]) {
+    const response = await call("tools/call", { name, arguments: args });
+    ok(`${name} ${JSON.stringify(args)} 返回工具错误`, response.result?.isError === true && Boolean(response.result.content?.[0]?.text));
+  }
+}
+
 console.log("\n【通知与畸形输入】");
 const before = seen.length;
 raw(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));

@@ -17,6 +17,8 @@ const TEN_URLS = Array.from({ length: 10 }, (_, i) => `https://example.com/p${i}
 
 let rateLimitHits = 0;
 const requests = [];
+const remotePdf = Buffer.from("%PDF-mock-fixture");
+const wavBytes = Buffer.from("RIFF\x00\xffmockwav", "latin1");
 
 function searchResponse(query) {
   if (query === "empty") return { results: [] };
@@ -98,6 +100,62 @@ function fetchResponse(url) {
 }
 
 const server = createServer((req, res) => {
+  // OCR/ASR 是 multipart，不能走下面的 utf8 JSON 解析。
+  if (req.url === "/v1/tools/ocr" || req.url === "/v1/tools/asr") {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      const latin = body.toString("latin1");
+      const name = latin.match(/filename="([^"]+)"/)?.[1] ?? "unknown";
+      const marker = latin.indexOf(`filename="${name}"`);
+      const dataStart = marker < 0 ? -1 : latin.indexOf("\r\n\r\n", marker) + 4;
+      const boundary = req.headers["content-type"]?.match(/boundary="?([^";]+)/)?.[1];
+      const dataEnd = dataStart > 3 ? latin.indexOf(`\r\n--${boundary}`, dataStart) : -1;
+      const uploaded = dataStart > 3 && dataEnd > dataStart ? body.subarray(dataStart, dataEnd) : Buffer.alloc(0);
+      requests.push({ path: req.url, name, uploaded, headers: req.headers });
+      if (name === "retry.wav" && requests.filter((r) => r.name === name).length === 1) {
+        res.writeHead(429, { "Retry-After": "0" });
+        res.end("rate limited");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url === "/v1/tools/ocr") {
+        res.end(JSON.stringify({
+          page_count: 1,
+          purpose: "text_recognition",
+          pages: [{ index: 0, text: `uploaded:${name}:${uploaded.toString("latin1")}`, finish_reason: "stop" }],
+        }));
+      } else {
+        res.end(JSON.stringify({ text: "mock transcript", duration_ms: 1500 }));
+      }
+    });
+    return;
+  }
+  if (req.url.startsWith("/fixture/")) {
+    requests.push({ path: req.url, method: req.method, headers: req.headers });
+    const path = req.url.split("?")[0];
+    const hops = Number(path.match(/\/(\d+)\.pdf$/)?.[1]);
+    if (hops > 0) {
+      res.writeHead(302, { Location: hops === 1 ? "sample.pdf" : `${hops - 1}.pdf` });
+    } else if (path === "/fixture/unsafe.pdf") {
+      res.writeHead(307, { Location: base.replace("://", "://user:private-marker@") + "/fixture/sample.pdf" });
+    } else if (path === "/fixture/partial.pdf") {
+      res.writeHead(206, { "Content-Range": `bytes 0-3/${remotePdf.length}` });
+      return res.end(remotePdf.subarray(0, 4));
+    } else if (path === "/fixture/sample.pdf") {
+      return res.end(remotePdf);
+    } else if (path === "/fixture/retry.wav") {
+      return res.end(wavBytes);
+    } else if (path === "/fixture/large.wav") {
+      res.writeHead(200, { "Transfer-Encoding": "chunked" });
+      res.write(Buffer.alloc(8 * 1024 * 1024));
+      return res.end("x");
+    } else if (path !== "/fixture/empty.pdf") {
+      res.writeHead(404);
+    }
+    return res.end();
+  }
   let raw = "";
   req.setEncoding("utf8");
   req.on("data", (chunk) => { raw += chunk; });
@@ -132,6 +190,7 @@ function startServer(env = {}) {
       DEEPSEEK_API_BASE: base,
       DEEPSEEK_API_KEY: "test-key",
       DEEPSEEK_ALLOWED_DIRS: "",
+      DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE: "",
       DEEPSEEK_ENABLED_TOOLS: "",
       DEEPSEEK_SEARCH_CACHE_TTL_MS: "300000",
       DEEPSEEK_CACHE_MAX_ENTRIES: "200",
@@ -428,6 +487,102 @@ ok("批内部分失败仍返回成功结果", !isErr(mixed) && txt(mixed).includ
 
 const beyond = await fetchPages({ urls: ["https://example.com/long"], offset: 999999 });
 ok("offset 越界给提示而非报错", !isErr(beyond) && txt(beyond).includes("超出正文长度"), txt(beyond));
+
+console.log("\n【sources：base64 / URL】");
+const ocrCall = (args) => call("tools/call", { name: "deepseek_ocr", arguments: args });
+const pdfBytes = Buffer.from("%PDF-1.4 mock", "utf8");
+const pdfB64 = pdfBytes.toString("base64");
+const ocrB64 = await ocrCall({ sources: [{ name: "inline.pdf", base64: pdfB64 }] });
+ok("OCR base64 成功", !isErr(ocrB64) && txt(ocrB64).includes("inline.pdf"), txt(ocrB64));
+const ocrUpload = requests.filter((r) => r.path === "/v1/tools/ocr").at(-1);
+ok("multipart 文件名正确", ocrUpload?.name === "inline.pdf");
+ok("上传字节等于 base64 解码结果", ocrUpload?.uploaded.equals(pdfBytes));
+
+const asrB64 = await call("tools/call", { name: "deepseek_asr", arguments: { sources: [{ name: "clip.wav", base64: Buffer.from("RIFFmockwav").toString("base64") }] } });
+ok("ASR base64 成功", !isErr(asrB64) && txt(asrB64).includes("mock transcript"), txt(asrB64));
+
+const beforeInvalid = requests.filter((r) => r.path === "/v1/tools/ocr").length;
+const badB64 = await ocrCall({ sources: [{ name: "a.pdf", base64: "@@@" }] });
+ok("非法 base64 本地拒绝", isErr(badB64) && txt(badB64).includes("不是合法 Base64"), txt(badB64));
+ok("非法 base64 不产生计费请求", requests.filter((r) => r.path === "/v1/tools/ocr").length === beforeInvalid);
+const noName = await ocrCall({ sources: [{ base64: pdfB64 }] });
+ok("缺 name 拒绝", isErr(noName) && txt(noName).includes("name 必需"), txt(noName));
+const remote = { url: `${base}/fixture/sample.pdf` };
+const bothSources = await ocrCall({ sources: [{ name: "a.pdf", base64: pdfB64, ...remote }] });
+ok("base64 与 url 只能给一个", isErr(bothSources) && txt(bothSources).includes("只能提供"), txt(bothSources));
+
+const privateUrl = await ocrCall({ sources: [{ url: `${base}/fixture/sample.pdf` }] });
+ok("默认拒绝私网 URL", isErr(privateUrl) && txt(privateUrl).includes("私有/环回"), txt(privateUrl));
+ok("拒绝时不下载 fixture", requests.filter((r) => r.path === "/fixture/sample.pdf").length === 0);
+
+const mapped = await ocrCall({ sources: [{ url: remote.url.replace("127.0.0.1", "[::ffff:7f00:1]") }] });
+ok("映射环回地址也被拒绝", isErr(mapped) && requests.filter((r) => r.path === "/fixture/sample.pdf").length === 0);
+const notEnabled = startServer({ DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE: "true" });
+try {
+  const before = requests.length;
+  const denied = await notEnabled.call("tools/call", { name: "deepseek_ocr", arguments: { sources: [remote] } });
+  ok("true 不能代替 1 开启私网", isErr(denied) && requests.length === before);
+} finally {
+  notEnabled.stop();
+}
+
+const sourceRoot = await realpath(await mkdtemp(join(tmpdir(), "ds-mcp-source-")));
+const urlServer = startServer({ DEEPSEEK_SOURCE_URL_ALLOW_PRIVATE: "1", DEEPSEEK_ALLOWED_DIRS: sourceRoot });
+async function submit(tool, args) {
+  const before = requests.length;
+  const result = await urlServer.call("tools/call", { name: `deepseek_${tool}`, arguments: args });
+  const sent = requests.slice(before);
+  return { result, uploads: sent.filter((r) => r.path.startsWith("/v1/")), downloads: sent.filter((r) => r.path.startsWith("/fixture/")) };
+}
+try {
+  const pdf = join(sourceRoot, "local.pdf");
+  const wav = join(sourceRoot, "local.wav");
+  await fixture(pdf, pdfBytes);
+  await fixture(wav, wavBytes);
+  const inline = { name: "data.pdf", base64: `data:application/pdf;base64,${pdfB64}` };
+  for (const [tool, path, bytes] of [["ocr", pdf, pdfBytes], ["asr", wav, wavBytes]]) {
+    const { result, uploads, downloads } = await submit(tool, { file: path });
+    ok(`${tool} 本地 file 原样上传`, !isErr(result) && downloads.length === 0 && uploads.length === 1 &&
+      uploads[0].path === `/v1/tools/${tool}` && uploads[0].uploaded.equals(bytes));
+  }
+  const five = await submit("ocr", { files: [pdf], sources: [inline, remote, { ...inline, name: "b.pdf" }, { ...inline, name: "c.pdf" }] });
+  ok("混合 5 项分别上传，URL 取末段文件名且仅下载一次", !isErr(five.result) && txt(five.result).includes("sample.pdf") &&
+    five.downloads.length === 1 && five.downloads[0].path === "/fixture/sample.pdf" && five.uploads.length === 5 &&
+    ["local.pdf", "data.pdf", "sample.pdf", "b.pdf", "c.pdf"].every((name) => five.uploads.some((r) =>
+      r.name === name && r.uploaded.equals(name === "sample.pdf" ? remotePdf : pdfBytes))));
+
+  for (const [label, args, tool = "ocr"] of [
+    ["file 与 files 并存", { file: pdf, files: [pdf] }], ["空 files", { files: [], sources: [remote] }],
+    ["空 file", { file: " ", sources: [remote] }], ["非法 files 项", { files: [pdf, null], sources: [remote] }],
+    ["空 sources", { file: pdf, sources: [] }], ["非数组 sources", { file: pdf, sources: remote }],
+    ["混合 6 项", { file: pdf, sources: [remote, inline, inline, inline, inline] }],
+    ["ASR 合计 2 项", { file: wav, sources: [{ url: `${base}/fixture/retry.wav` }] }, "asr"],
+    ["后项 Base64 非法", { sources: [remote, { name: "bad.pdf", base64: "@@@@" }] }],
+    ["后项扩展名非法", { sources: [remote, { ...remote, name: "bad.exe" }] }],
+    ["后项 URL 非法", { sources: [remote, { url: "not-a-url" }] }],
+    ["空字段仍然冲突", { sources: [{ ...remote, base64: "" }] }],
+  ]) {
+    const { result, uploads, downloads } = await submit(tool, args);
+    ok(`${label}：不下载也不上传`, isErr(result) && downloads.length === 0 && uploads.length === 0);
+  }
+  const three = await submit("ocr", { file: pdf, sources: [{ url: `${base}/fixture/3.pdf` }] });
+  ok("单本地路径与三跳相对重定向可混用", !isErr(three.result) && three.downloads.length === 4 &&
+    three.uploads.length === 2 && three.uploads.some((r) => r.uploaded.equals(remotePdf)));
+  for (const [path, hits, tool = "ocr"] of [["4.pdf", 4], ["unsafe.pdf", 1], ["empty.pdf", 1], ["partial.pdf", 1], ["missing.pdf", 1], ["large.wav", 1, "asr"]]) {
+    const source = { url: `${base}/fixture/${path}?token=private-marker` };
+    const { result, uploads, downloads } = await submit(tool, { sources: tool === "ocr" ? [inline, source] : [source] });
+    ok(`${path} 下载失败：整批零上传、错误不带凭据`, isErr(result) && uploads.length === 0 && downloads.length === hits &&
+      !JSON.stringify(result).includes("private-marker"));
+  }
+  const retry = await submit("asr", { sources: [{ url: `${base}/fixture/retry.wav` }] });
+  ok("ASR 429 重传相同字节，不重复下载", !isErr(retry.result) && txt(retry.result).includes("mock transcript") &&
+    retry.downloads.length === 1 && retry.uploads.length === 2 && retry.uploads.every((r) => r.name === "retry.wav" && r.uploaded.equals(wavBytes)));
+  ok("下载及每次跳转均不携带 API 凭据", requests.filter((r) => r.path.startsWith("/fixture/")).every((r) =>
+    r.method === "GET" && !r.headers.authorization && !JSON.stringify(r.headers).includes("test-key")));
+} finally {
+  urlServer.stop();
+  await rm(sourceRoot, { recursive: true, force: true });
+}
 
 console.log("\n【TTS 输出路径】");
 const ttsPath = join(tmpdir(), `ds-mcp-tts-${Date.now()}.wav`);
