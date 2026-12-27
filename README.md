@@ -4,7 +4,7 @@
 
 把 DeepSeek 独立工具接口封装成 MCP 工具，供 AI 客户端调用。
 
-`v1.0.0` + [未发布变更](CHANGELOG.md#unreleased) · Node.js ≥ 20 · 零运行时依赖 · MCP stdio
+`v1.1.0` · Node.js ≥ 20 · 零运行时依赖 · MCP stdio
 
 ![CI](https://github.com/EVOL233awa/deepseek-tool-apis-mcp/actions/workflows/ci.yml/badge.svg)
 
@@ -67,7 +67,7 @@
 
 ### 图片搜索
 
-**v1.0.0 发布包不含此工具。** 使用更新后的源码并重启 MCP 服务。若已设置 `DEEPSEEK_ENABLED_TOOLS`，请在原列表中加入 `image_search`；单独启用 `search` 仍只提供网页搜索。
+**从 v1.0.0 升级：** 更新到 v1.1.0 后重启 MCP 服务。若已设置 `DEEPSEEK_ENABLED_TOOLS`，请在原列表中加入 `image_search`；单独启用 `search` 仍只提供网页搜索。
 
 `deepseek_image_search` 每次接受一条 `query`，或一张 `image` 和可选的辅助文字。以文搜图：
 
@@ -182,7 +182,7 @@ node server.mjs --check
 `--check` 只读取配置、不发网络请求：
 
 ```text
-deepseek-tool-apis-mcp 1.0.0
+deepseek-tool-apis-mcp 1.1.0
 node: v22.x
 api_base: https://api.deepseek.com
 api_key: 已配置

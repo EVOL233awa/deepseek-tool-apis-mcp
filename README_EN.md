@@ -4,7 +4,7 @@
 
 DeepSeek's standalone tool APIs, exposed as MCP tools.
 
-`v1.0.0` + [Unreleased](CHANGELOG.md#unreleased) · Node.js ≥ 20 · Zero runtime dependencies · MCP stdio
+`v1.1.0` · Node.js ≥ 20 · Zero runtime dependencies · MCP stdio
 
 ![CI](https://github.com/EVOL233awa/deepseek-tool-apis-mcp/actions/workflows/ci.yml/badge.svg)
 
@@ -67,7 +67,7 @@ DeepSeek's standalone tool APIs, exposed as MCP tools.
 
 ### Image search
 
-**Not included in v1.0.0.** Run the updated source and restart the MCP server. If `DEEPSEEK_ENABLED_TOOLS` is set, add `image_search` to the list. `search` alone still enables web search only.
+**Upgrading from v1.0.0:** Restart the MCP server after updating to v1.1.0. If `DEEPSEEK_ENABLED_TOOLS` is set, add `image_search` to the list. `search` alone still enables web search only.
 
 `deepseek_image_search` accepts one `query` or one `image` with optional text. To search by text:
 
@@ -182,7 +182,7 @@ Zero dependencies, no `npm install` needed; `node server.mjs` starts the MCP std
 `--check` only reads configuration and makes no network requests (CLI output is in Chinese):
 
 ```text
-deepseek-tool-apis-mcp 1.0.0
+deepseek-tool-apis-mcp 1.1.0
 node: v22.x
 api_base: https://api.deepseek.com
 api_key: 已配置
